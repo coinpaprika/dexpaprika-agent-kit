@@ -16,6 +16,11 @@ calling: Nebius Token Factory, OpenRouter, OpenAI or a local Ollama.
 Each one is a single file of under 120 lines. The shared plumbing is in
 [`agentkit.py`](agentkit.py).
 
+`pool_radar.py` sees a pool about an hour after it is created: the hosted MCP server searches
+like a free key, and free search leaves out the last hour. To post pools as soon as they are
+indexed, call `https://api-pro.dexpaprika.com/networks/{network}/pools/search` with a Dev, Pro
+or Enterprise key ([plans](https://dexpaprika.com/api/pricing)).
+
 ## Run it
 
 ```bash
