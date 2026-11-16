@@ -2,7 +2,8 @@
 
 Every few minutes it asks DexPaprika for the newest pools on one network, skips the ones
 below a liquidity floor, and sends the rest with token symbols and a link. No model and no
-DexPaprika key are needed.
+DexPaprika key are needed. A pool reaches it about an hour after it is created, because the
+hosted MCP server searches like a free key.
 
     python pool_radar.py                      # watch, with settings from .env
     python pool_radar.py --once               # one pass, then exit (for cron)
