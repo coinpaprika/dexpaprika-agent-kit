@@ -886,3 +886,27 @@ def test_a_failed_last_post_is_tried_again_next_pass(state: str, monkeypatch: py
     posting(monkeypatch)
     assert run(pool_radar.scan(Paged([page(["c", "b", "a"])]), "base", 0, seen)) == 2
     assert list(seen) == ["a", "b", "c"]
+
+
+def mixed(ids: list[str], low: set[str]) -> dict[str, Any]:
+    """A page where the pools in `low` sit under a 5000 floor."""
+    rows = page(ids, more=False)
+    for p in rows["results"]:
+        p["liquidity_usd"] = 100 if p["id"] in low else 10000
+    return rows
+
+
+def test_last_skips_pools_under_the_floor(state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    posted = posting(monkeypatch)
+    seen: dict[str, None] = {}
+    assert run(pool_radar.scan(Paged([mixed(["x", "c", "b", "a"], {"x"})]), "base", 5000, seen, last=2)) == 2
+    assert posted == ["b", "c"]  # the newest pool is under the floor, so the two after it are posted
+
+
+def test_the_waiting_count_leaves_out_pools_under_the_floor(
+    state: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    posting(monkeypatch, ok=lambda pool: pool["id"] != "b")
+    seen = dict.fromkeys(["a"])
+    assert run(pool_radar.scan(Paged([mixed(["c", "x", "b", "a"], {"x"})]), "base", 5000, seen)) == 0
+    assert "2 alerts waiting for the next pass" in capsys.readouterr().out  # b and c, not x

@@ -324,6 +324,7 @@ _CLOSING_TAG = re.compile(r"<\s*/\s*tool_result", re.IGNORECASE)
 def as_data(text: str) -> str:
     """A tool result marked as data for the model. A closing tag inside it, in any case or spacing,
     cannot end the block early."""
+    # "<\/tool-result" reads the same to a person and matches no closing tag, in any spelling.
     return "<tool_result>\n" + _CLOSING_TAG.sub("<\\/tool-result", text) + "\n</tool_result>"
 
 
