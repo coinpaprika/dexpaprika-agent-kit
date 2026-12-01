@@ -1,5 +1,6 @@
 # DexPaprika agent kit
 
+<!-- Made a copy from the template? Point this badge at your repo. -->
 [![ci](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/ci.yml)
 
 Three small Python agents for on-chain DEX data that run without you: a chat agent you can put
@@ -36,15 +37,17 @@ python pool_radar.py        # no keys; alerts print in the terminal
 `signal_agent.py` prints one line per pool, then the numbers behind it (a run on 1 Dec 2026):
 
 ```
-USDC/WETH on ethereum: HOLD  RSI 84 is overbought, but the MACD histogram (+2.812) is still rising.
-  price 1705.176982  rsi 83.755469  macd hist 2.812181  bbands 1616.339038 / 1738.128402
-SOL/USDC on solana: HOLD  RSI 74 is overbought, but the MACD histogram (+0.01265) is still rising.
-  price 73.395798  rsi 74.205143  macd hist 0.012653  bbands 70.205713 / 74.953685
+USDC/WETH on ethereum: HOLD  RSI 69.6 is between 30 and 70: no extreme to act on.
+  price 1697.062812  rsi 69.617803  macd hist 0.979856  bbands 1620.285592 / 1740.000867
+SOL/USDC on solana: HOLD  RSI 61.5 is between 30 and 70: no extreme to act on.
+  price 73.123803  rsi 61.541569  macd hist -0.050003  bbands 70.417493 / 74.968702
 ```
 
-Without a model it applies a plain rule: buy when RSI is under 30 and the MACD histogram has
-turned positive, sell when RSI is over 70 and it has turned negative, otherwise hold. An extreme
-RSI on its own is a hold, which is why both pools above hold while their momentum still rises.
+Without a model it applies a plain rule: buy when RSI is under 30 and the MACD histogram is
+positive, sell when RSI is over 70 and the histogram is negative, otherwise hold. Both conditions
+have to hold at once, so most runs print HOLD; a BUY or SELL line looks the same with its own reason.
+An extreme RSI on its own is a hold: earlier the same day the first pool printed "RSI 83.8 is
+overbought, but the MACD histogram (+2.812) is still positive".
 
 `pool_radar.py` first remembers the pools that already exist, then alerts on every pool created
 after that. Add `--last 2` to also post the two newest existing pools straight away, which is the
@@ -65,8 +68,9 @@ python market_chat.py "What are the top 3 WETH pools on Ethereum by 24h volume?"
 python market_chat.py   # or chat interactively
 ```
 
-It prints each tool call as the model makes it, so you can see how it gets to the answer. If the
-model API or the network fails, that question ends with one line saying why and the chat goes on.
+It prints each tool call to stderr as the model makes it, one line each in the form
+`  > toolName {"argument": "value"}`, so you can see how it gets to the answer. If the model API
+or the network fails, that question ends with one line saying why and the chat goes on.
 
 ## How it works
 
@@ -91,7 +95,7 @@ Click **Use this template** on GitHub, or fork. Things people usually change fir
   `getPoolTransactions` for individual swaps.
 - `rule()` in `signal_agent.py` is the no-model strategy. `SYSTEM` is the one the model follows.
 - `post()` in `pool_radar.py` is where alerts go. Slack, email or a database are a few lines each.
-- The badge at the top points at this repo. Change `coinpaprika/dexpaprika-agent-kit` to yours.
+- The CI badge at the top of this file points at this repo. Change `coinpaprika/dexpaprika-agent-kit` to yours.
 
 ## Running pool_radar from cron or CI
 
@@ -133,9 +137,10 @@ from [console.dexpaprika.com](https://console.dexpaprika.com) raises its limits.
 quotas are on the [pricing page](https://dexpaprika.com/api/pricing), and everything else is in
 the [docs](https://docs.dexpaprika.com).
 
-On Ollama, start the server with `OLLAMA_CONTEXT_LENGTH=16384` or more and pick a model with tool
-calling. The tool descriptions do not fit in the default 4k context, and a model that cannot see
-them picks the wrong tools.
+On Ollama, start the server with `OLLAMA_CONTEXT_LENGTH=32768` and pick a model with tool calling.
+The descriptions of the tools in `TOOLS` alone are about 25,000 characters, and one answer can add up
+to `TURN_TOOL_CHARS` (24,000) characters of tool results, so the default 4k context is far too small
+and 16k is tight. On a smaller context, lower `MAX_TOOL_CHARS` and `TURN_TOOL_CHARS` in `.env`.
 
 ## Checks
 
@@ -146,10 +151,9 @@ mypy .          # types
 python smoke.py # live: every agent's DexPaprika calls against the real server, no keys
 ```
 
-CI runs ruff, mypy and the offline tests on every push and pull request, and the live check on
-pushes to `main`. In this
-repo the live check also runs every morning, so a change on the server side shows up here before
-it shows up in your copy.
+CI runs ruff, mypy and the offline tests on every push and pull request. The live check and
+`pip-audit` run on pushes to `main`, and in this repo every morning as well, so a change on the
+server side shows up here before it shows up in your copy.
 
 ## Also
 

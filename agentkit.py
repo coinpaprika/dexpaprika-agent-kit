@@ -32,7 +32,7 @@ from dotenv import load_dotenv
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
-from mcp_types import REQUEST_TIMEOUT
+from mcp_types import INTERNAL_ERROR, REQUEST_TIMEOUT
 from openai import APIError, AsyncOpenAI
 
 # .env fills in whatever the real environment leaves unset. It is read here, at import, so the
@@ -76,9 +76,10 @@ class DexPaprikaError(RuntimeError):
         retryable: bool = False,
         fallback_tool: str | None = None,
         suggestion: str | None = None,
+        retry_after: float | None = None,
     ) -> None:
         self.tool, self.code, self.retryable = tool, code, retryable
-        self.fallback_tool, self.suggestion = fallback_tool, suggestion
+        self.fallback_tool, self.suggestion, self.retry_after = fallback_tool, suggestion, retry_after
         hint = f" {suggestion}" if suggestion else ""
         super().__init__(f"{tool}: {code} {message}.{hint}".replace("..", "."))
 
@@ -87,6 +88,10 @@ def parse_error(tool: str, text: str) -> DexPaprikaError:
     """Turn an error result into a DexPaprikaError. DexPaprika errors are JSON; others are text."""
     try:
         err = json.loads(text)["error"]
+        try:  # sent with DP429_RATE_LIMITED when the API says how long to wait
+            retry_after = float(err["retry_after_seconds"])
+        except (KeyError, TypeError, ValueError):
+            retry_after = None
         return DexPaprikaError(
             tool,
             str(err.get("code", "ERROR")),
@@ -94,6 +99,7 @@ def parse_error(tool: str, text: str) -> DexPaprikaError:
             bool(err.get("retryable")),
             err.get("fallback_tool"),
             err.get("suggestion"),
+            retry_after,
         )
     except (ValueError, KeyError, TypeError, AttributeError):
         return DexPaprikaError(tool, "TOOL_ERROR", " ".join(text.split())[:500])
@@ -109,18 +115,28 @@ class Tools(Protocol):
 NETWORK_ERRORS = (httpx2.TransportError, TimeoutError, ConnectionError, MCPError)
 
 
+# What the MCP SDK raises for an HTTP error status other than 404 that has no JSON-RPC body, such
+# as a 502 from a proxy. The SDK drops the status code, so this message is all there is to go on.
+HTTP_ERROR = "Server returned an error response"
+
+
+def is_http_error(e: BaseException) -> bool:
+    return isinstance(e, MCPError) and e.code == INTERNAL_ERROR and e.message == HTTP_ERROR
+
+
 def is_transient(e: BaseException) -> bool:
-    """Worth another try: a network failure, a request that timed out, or an error marked retryable."""
+    """Worth another try: a network failure, a timeout, an HTTP error status, or an error marked retryable."""
     if isinstance(e, DexPaprikaError):
         return e.retryable
     if isinstance(e, MCPError):  # a closed session or a protocol error will not fix itself
-        return e.code == REQUEST_TIMEOUT
+        return e.code == REQUEST_TIMEOUT or is_http_error(e)
     return isinstance(e, (httpx2.TransportError, TimeoutError, ConnectionError))
 
 
-def backoff(attempt: int) -> float:
-    """Seconds to wait before another try: 2, 4, 8... plus up to a second of jitter."""
-    return 2**attempt + random.random()
+def backoff(attempt: int, hint: float | None = None) -> float:
+    """Seconds to wait before another try: 2, 4, 8... plus up to a second of jitter, or longer if
+    the server asked for it (capped at a minute)."""
+    return max(2**attempt + random.random(), min(hint or 0, 60))
 
 
 def mcp_headers() -> dict[str, str]:
@@ -190,7 +206,7 @@ async def call(mcp: Tools, name: str, args: dict[str, Any], attempts: int = 3) -
         except (DexPaprikaError, *NETWORK_ERRORS) as e:
             if attempt == attempts or not is_transient(e):
                 raise
-            await asyncio.sleep(backoff(attempt))
+            await asyncio.sleep(backoff(attempt, getattr(e, "retry_after", None)))
 
 
 # Control, format (bidi overrides, zero-width, Unicode tags, soft hyphen), surrogate, private-use,
@@ -338,7 +354,8 @@ async def chat(
                 model=llm.name, messages=messages, tools=tools, tool_choice="none" if final else "auto"
             )
             msg = reply.choices[0].message if reply.choices else None
-            calls = [] if final or msg is None else (msg.tool_calls or [])
+            # Only function calls: a proxy or newer SDK may send other kinds, which this loop cannot run.
+            calls = [] if final or msg is None else [tc for tc in msg.tool_calls or [] if getattr(tc, "function", None)]
             # Only the standard fields go back: some providers reject extras such as reasoning.
             entry: dict[str, Any] = {"role": "assistant", "content": strip_thinking(msg and msg.content) or None}
             if calls:
@@ -353,6 +370,9 @@ async def chat(
             messages.append(entry)
             if not calls:
                 answer = entry["content"] or ""
+                if not answer:  # an assistant entry with neither text nor tool calls is rejected later
+                    messages.pop()
+                    return "The model gave no usable answer. Try again, or use a model with tool-calling support."
                 if _TEXT_TOOL_CALL.search(answer) and not final:
                     messages.append(
                         {
@@ -362,7 +382,7 @@ async def chat(
                         }
                     )
                     continue
-                if not answer or _TEXT_TOOL_CALL.search(answer):
+                if _TEXT_TOOL_CALL.search(answer):
                     return "The model gave no usable answer. Try again, or use a model with tool-calling support."
                 return answer
             for i, tc in enumerate(entry["tool_calls"]):
@@ -402,6 +422,11 @@ def explain(e: BaseException) -> str | None:
     cause = root_cause(e)
     if isinstance(cause, DexPaprikaError):
         return str(cause)
+    if is_http_error(cause):
+        return (
+            f"{MCP_URL} answered with an HTTP error (the MCP SDK does not say which). "
+            "Check DEXPAPRIKA_MCP_URL and DEXPAPRIKA_API_KEY, or try again later."
+        )
     if isinstance(cause, MCPError) and not is_transient(cause):
         return f"The DexPaprika MCP server returned an error: {cause}"
     if isinstance(cause, NETWORK_ERRORS):

@@ -21,7 +21,7 @@ import os
 from typing import Any
 
 from mcp.shared.exceptions import MCPError
-from openai import APIError
+from openai import APIError, BadRequestError
 
 from agentkit import (
     LLM,
@@ -44,6 +44,8 @@ DEFAULT_POOLS = (
     "solana:Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE"  # SOL/USDC, Orca
 )
 SIGNALS = {"buy", "sell", "hold"}
+# The fields each indicator must have before a signal is worth computing.
+NEEDED = {"rsi": ("value",), "macd": ("histogram",), "bbands": ("lower", "upper")}
 
 SYSTEM = """You turn technical indicators for one DEX pool into a paper trading signal.
 Reply with JSON only: {"signal": "buy" | "sell" | "hold", "reason": "<one sentence>"}.
@@ -89,7 +91,11 @@ async def snapshot(mcp: Tools, network: str, pool: str, interval: str) -> dict[s
         if not series.get("data"):
             raise ValueError(f"no {ind} data yet for this pool at {interval}")
         latest = series["data"][-1]
-        out[ind] = {k: round(v, 6) for k, v in latest.items() if k != "timestamp"}
+        values = {k: round(v, 6) for k, v in latest.items() if isinstance(v, (int, float)) and k != "timestamp"}
+        missing = [k for k in NEEDED[ind] if k not in values]
+        if missing:
+            raise ValueError(f"the latest {ind} has no {', '.join(missing)} yet")
+        out[ind] = values
     candles = await call(
         mcp,
         "getPoolOHLCV",
@@ -101,7 +107,7 @@ async def snapshot(mcp: Tools, network: str, pool: str, interval: str) -> dict[s
             "rationale": why,
         },
     )
-    if not candles:
+    if not candles or not isinstance(candles[-1].get("close"), (int, float)):
         raise ValueError(f"no {interval} candles in the last 24 hours")
     out["price"] = round(candles[-1]["close"], 6)  # the newest candle, which may still be open
     return out
@@ -110,23 +116,23 @@ async def snapshot(mcp: Tools, network: str, pool: str, interval: str) -> dict[s
 def rule(s: dict[str, Any]) -> dict[str, str]:
     """The no-model strategy. Buy needs RSI under 30 and a positive MACD histogram (oversold and
     turning up); sell needs RSI over 70 and a negative one (overbought and turning down). An
-    extreme RSI alone is a hold: price can stay overbought for a long time while momentum rises."""
+    extreme RSI alone is a hold: price can stay overbought for a long time while momentum holds up."""
     rsi, hist = s["rsi"]["value"], s["macd"]["histogram"]
     if rsi < 30:
         if hist > 0:
-            return {"signal": "buy", "reason": f"RSI {rsi:.0f} is oversold and the MACD histogram turned positive."}
+            return {"signal": "buy", "reason": f"RSI {rsi:.1f} is oversold and the MACD histogram turned positive."}
         return {
             "signal": "hold",
-            "reason": f"RSI {rsi:.0f} is oversold, but the MACD histogram ({hist:+.4g}) has not turned up.",
+            "reason": f"RSI {rsi:.1f} is oversold, but the MACD histogram ({hist:+.4g}) has not turned up.",
         }
     if rsi > 70:
         if hist < 0:
-            return {"signal": "sell", "reason": f"RSI {rsi:.0f} is overbought and the MACD histogram turned negative."}
+            return {"signal": "sell", "reason": f"RSI {rsi:.1f} is overbought and the MACD histogram turned negative."}
         return {
             "signal": "hold",
-            "reason": f"RSI {rsi:.0f} is overbought, but the MACD histogram ({hist:+.4g}) is still rising.",
+            "reason": f"RSI {rsi:.1f} is overbought, but the MACD histogram ({hist:+.4g}) is still positive.",
         }
-    return {"signal": "hold", "reason": f"RSI {rsi:.0f} is between 30 and 70: no extreme to act on."}
+    return {"signal": "hold", "reason": f"RSI {rsi:.1f} is between 30 and 70: no extreme to act on."}
 
 
 def parse_signal(text: str) -> dict[str, str] | None:
@@ -147,18 +153,18 @@ async def decide(s: dict[str, Any], llm: LLM | None) -> dict[str, str]:
         return rule(s)
     # Numbers only: the pair's symbols are chosen by whoever made the token, so the model never sees them.
     facts = {k: v for k, v in s.items() if k != "pair"}
+    request = {
+        "model": llm.name,
+        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": json.dumps(facts)}],
+    }
     try:
-        reply = await llm.client.chat.completions.create(
-            model=llm.name,
-            messages=[
-                {"role": "system", "content": SYSTEM},
-                {"role": "user", "content": json.dumps(facts)},
-            ],
-            temperature=0,  # the same numbers should give the same signal
-        )
+        try:  # temperature 0: the same numbers should give the same signal
+            reply = await llm.client.chat.completions.create(**request, temperature=0)
+        except BadRequestError:  # some reasoning models accept only their default temperature
+            reply = await llm.client.chat.completions.create(**request)
         answer = parse_signal(reply.choices[0].message.content or "") if reply.choices else None
         problem = "the model's answer was not one of buy, sell or hold"
-    except APIError as e:
+    except (APIError, AttributeError, TypeError) as e:  # an API failure or a reply in an odd shape
         answer, problem = None, f"the model API failed ({type(e).__name__})"
     if answer:
         return answer
@@ -175,9 +181,11 @@ async def main() -> None:
             try:
                 s = await snapshot(mcp, network, pool, interval)
             except POOL_ERRORS as e:
-                print(f"{network}:{clean(pool, 16)} skipped: {explain(e) or repr(root_cause(e))}")
+                cause = root_cause(e)
+                why = explain(cause) or (str(cause) if isinstance(cause, ValueError) else repr(cause))
+                print(f"{network}:{clean(pool, 16)} skipped: {why}")
                 continue
-            d = await decide(s, llm)
+            d = await decide(s, llm)  # never raises: a failed model falls back to rule()
             print(f"{s['pair']} on {clean(network)}: {d['signal'].upper()}  {d['reason']}")
             print(
                 f"  price {s['price']}  rsi {s['rsi']['value']}  macd hist {s['macd']['histogram']}  "

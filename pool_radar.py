@@ -35,12 +35,23 @@ import urllib.request
 from collections.abc import Callable
 from typing import Any
 
-from agentkit import DexPaprikaError, Tools, call, clean, dexpaprika, explain, root_cause, run, setting
+from mcp.shared.exceptions import MCPError
+
+from agentkit import NETWORK_ERRORS, DexPaprikaError, Tools, call, clean, dexpaprika, explain, root_cause, run, setting
 
 STATE_FILE = setting("RADAR_STATE_FILE", ".pool_radar_seen.json")
 PAGE_SIZE, MAX_PAGES = 100, 5  # up to 500 new pools per pass, enough for Solana every 5 minutes
 MAX_BACKOFF = 900  # seconds: while the server is down, look again at least every 15 minutes
 WARNING = "New pools are unvetted and many are scams. Not a recommendation."
+KEEP = 5000  # pool ids remembered between passes
+
+
+def num(value: Any) -> float:
+    """A number from a tool result, or 0 when the field is missing or not a number."""
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def message(network: str, pool: dict[str, Any], pair: str, quote: Callable[[str], str]) -> str:
@@ -48,8 +59,8 @@ def message(network: str, pool: dict[str, Any], pair: str, quote: Callable[[str]
     address = re.sub(r"[^A-Za-z0-9_.:-]", "", str(pool.get("id", "")))
     return (
         f"New pool on {quote(network)}: {quote(pair)} on {quote(clean(pool.get('dex_name'), 40))}\n"
-        f"Liquidity ${pool.get('liquidity_usd') or 0:,.0f} · 24h volume ${pool.get('volume_usd_24h') or 0:,.0f}"
-        f" · {int(pool.get('transactions_24h') or 0)} txns · created {clean(pool.get('created_at'), 25)}\n"
+        f"Liquidity ${num(pool.get('liquidity_usd')):,.0f} · 24h volume ${num(pool.get('volume_usd_24h')):,.0f}"
+        f" · {num(pool.get('transactions_24h')):,.0f} txns · created {clean(pool.get('created_at'), 25)}\n"
         f"https://dexpaprika.com/{network}/pool/{address}\n{WARNING}"
     )
 
@@ -57,8 +68,8 @@ def message(network: str, pool: dict[str, Any], pair: str, quote: Callable[[str]
 def send(url: str, body: dict[str, Any], where: str) -> str:
     """POST one message. Returns "ok", "retry" (worth another pass) or "drop" (this message never will).
 
-    A destination that says the URL or token is wrong ends the run: otherwise every pool would be
-    marked as handled while nothing gets posted.
+    A destination that rejects the request itself (a wrong URL, token or Telegram chat id) ends the
+    run: otherwise every pool would be marked as handled while nothing gets posted.
     """
     req = urllib.request.Request(
         url,
@@ -70,8 +81,10 @@ def send(url: str, body: dict[str, Any], where: str) -> str:
         urllib.request.urlopen(req, timeout=15).close()
         return "ok"
     except urllib.error.HTTPError as e:  # the URL holds the bot token or webhook secret: never print it
-        if e.code in (401, 403, 404):
-            raise SystemExit(f"{where} rejected the post (HTTP {e.code}): check the URL or token in .env.") from None
+        if e.code in (400, 401, 403, 404):
+            raise SystemExit(
+                f"{where} rejected the post (HTTP {e.code}): check its URL, token or chat id in .env."
+            ) from None
         print(f"  {where} post failed: HTTP {e.code}")
         return "retry" if e.code == 429 or e.code >= 500 else "drop"
     except OSError as e:
@@ -117,10 +130,12 @@ def load_seen() -> dict[str, None]:
 
 
 def save_seen(seen: dict[str, None]) -> None:
-    """Write the state atomically, so a crash mid-write never leaves a broken file."""
+    """Keep the newest KEEP ids and write them atomically, so a crash mid-write never breaks the file."""
+    for old in list(seen)[:-KEEP]:
+        del seen[old]
     tmp = STATE_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(list(seen)[-5000:], f)
+        json.dump(list(seen), f)
     os.replace(tmp, STATE_FILE)
 
 
@@ -140,9 +155,9 @@ async def new_pools(mcp: Tools, network: str, seen: dict[str, None]) -> list[dic
             args["cursor"] = cursor
         page = await call(mcp, "getNetworkPools", args)
         pools += page["results"]
-        if not seen or any(p["id"] in seen for p in page["results"]) or not page.get("has_next_page"):
-            break  # a first pass needs one page; later passes stop at the first pool already seen
         cursor = page.get("next_cursor")
+        if not seen or any(p["id"] in seen for p in page["results"]) or not page.get("has_next_page") or not cursor:
+            break  # a first pass needs one page; later passes stop at the first pool already seen
     else:
         print(
             f"More than {PAGE_SIZE * MAX_PAGES} pools were created since the last pass; older ones are "
@@ -164,7 +179,7 @@ async def pair_of(mcp: Tools, network: str, pool: dict[str, Any]) -> str:
             },
         )
         tokens = details.get("tokens", [])
-    except DexPaprikaError:
+    except (DexPaprikaError, MCPError, *NETWORK_ERRORS):  # the alert still goes out, with addresses
         tokens = pool.get("tokens", [])
     return "/".join(clean(t.get("symbol") or str(t.get("id", "?"))[:8], 20) for t in tokens)
 
@@ -181,10 +196,12 @@ async def scan(mcp: Tools, network: str, floor: float, seen: dict[str, None], la
         seen.update(dict.fromkeys(p["id"] for p in reversed(fresh)))
         save_seen(seen)
         print(f"First pass: remembered {len(fresh)} existing pools. Alerts start with pools created after this.")
-        fresh = [p for p in fresh if (p.get("liquidity_usd") or 0) >= floor][:last]
+        fresh = [p for p in fresh if num(p.get("liquidity_usd")) >= floor][:last]
+        if fresh:
+            print(f"Posting the newest {len(fresh)} now, as asked with --last.")
     posted = 0
     for pool in reversed(fresh):
-        if (pool.get("liquidity_usd") or 0) >= floor:
+        if num(pool.get("liquidity_usd")) >= floor:
             if not await post(network, pool, await pair_of(mcp, network, pool)):
                 continue  # not marked as seen, so the next pass tries it again
             posted += 1
@@ -192,6 +209,11 @@ async def scan(mcp: Tools, network: str, floor: float, seen: dict[str, None], la
             seen[pool["id"]] = None
             save_seen(seen)
     return posted
+
+
+def pause(interval: int, failures: int) -> float:
+    """Back off while passes keep failing, but look again at least every MAX_BACKOFF seconds."""
+    return max(interval, min(interval * 2**failures, MAX_BACKOFF))
 
 
 async def main() -> None:
@@ -204,23 +226,22 @@ async def main() -> None:
     interval = setting("RADAR_INTERVAL", 300, int, minimum=10)
     seen = load_seen()
     print(f"Watching {network} for new pools with at least ${floor:,.0f} liquidity.")
-    failures = 0
+    failures, worked = 0, False
     while True:
         try:
             async with dexpaprika() as mcp:
                 posted = await scan(mcp, network, floor, seen, opts.last)
             print(f"Pass done, {posted} posted, {len(seen)} pools known.")
-            failures = 0
+            failures, worked = 0, True
         except Exception as e:  # noqa: BLE001 - a watcher keeps going; --once reports and exits
             cause = root_cause(e)
-            if opts.once or (isinstance(cause, DexPaprikaError) and not cause.retryable):
-                raise  # a wrong network id or similar: retrying will not fix it
+            if opts.once or (not worked and isinstance(cause, DexPaprikaError) and not cause.retryable):
+                raise  # a wrong network id or similar on the first pass: retrying will not fix it
             failures += 1
             print(f"Pass failed: {explain(cause) or repr(cause)}. Trying again.")
         if opts.once:
             return
-        # Back off while things keep failing, but keep looking at least every MAX_BACKOFF seconds.
-        await asyncio.sleep(max(interval, min(interval * 2**failures, MAX_BACKOFF)))
+        await asyncio.sleep(pause(interval, failures))
 
 
 if __name__ == "__main__":

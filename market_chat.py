@@ -1,7 +1,7 @@
 """market-chat: ask about DEX markets in plain language.
 
 The model picks DexPaprika tools on its own: pools, tokens, prices, OHLCV, indicators and
-search across every chain DexPaprika indexes. No DexPaprika key is needed.
+search across every chain DexPaprika indexes. The tools in TOOLS need no DexPaprika key.
 
     python market_chat.py                                  # interactive
     python market_chat.py "top 5 WETH pools on Ethereum"   # one question, then exit

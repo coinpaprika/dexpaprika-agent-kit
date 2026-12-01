@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from mcp.shared.exceptions import MCPError
-from mcp_types import CONNECTION_CLOSED, REQUEST_TIMEOUT
+from mcp_types import CONNECTION_CLOSED, INTERNAL_ERROR, REQUEST_TIMEOUT
 
 import agentkit
 import market_chat
@@ -436,7 +436,7 @@ def http_error(code: int) -> urllib.error.HTTPError:
     return urllib.error.HTTPError("https://x.invalid", code, "x", {}, io.BytesIO())  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize(("code", "want"), [(429, "retry"), (500, "retry"), (503, "retry"), (400, "drop")])
+@pytest.mark.parametrize(("code", "want"), [(429, "retry"), (500, "retry"), (503, "retry"), (413, "drop")])
 def test_send_sorts_failures(monkeypatch: pytest.MonkeyPatch, code: int, want: str) -> None:
     def fail(*a: Any, **k: Any) -> None:
         raise http_error(code)
@@ -445,7 +445,7 @@ def test_send_sorts_failures(monkeypatch: pytest.MonkeyPatch, code: int, want: s
     assert pool_radar.send("https://x.invalid", {}, "Discord") == want
 
 
-@pytest.mark.parametrize("code", [401, 403, 404])
+@pytest.mark.parametrize("code", [400, 401, 403, 404])
 def test_a_dead_webhook_stops_the_radar(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
     def fail(*a: Any, **k: Any) -> None:
         raise http_error(code)
@@ -482,7 +482,11 @@ def test_radar_drops_a_pool_the_destination_rejects(monkeypatch: pytest.MonkeyPa
         (25, 1, "buy", "turned positive"),
         (25, -1, "hold", "has not turned up"),
         (75, -1, "sell", "turned negative"),
-        (85, 3.8, "hold", "still rising"),
+        (85, 3.8, "hold", "still positive"),
+        (75, 0, "hold", "still positive"),
+        (25, 0, "hold", "has not turned up"),
+        (30, 1, "hold", "between 30 and 70"),
+        (70, -1, "hold", "between 30 and 70"),
         (50, 0.1, "hold", "between 30 and 70"),
     ],
 )
@@ -516,7 +520,11 @@ def test_one_broken_pool_does_not_stop_the_watchlist(monkeypatch: pytest.MonkeyP
     class Mixed(FakeMCP):
         async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
             if args["pool_address"] == "bad" and name == "getPoolIndicator":
-                self.answers[name] = {"data": [{"value": None}]}  # a TypeError when rounded
+                self.answers[name] = {"data": [{"timestamp": 1}]}  # no value yet
+            elif args["pool_address"] == "nocandles" and name == "getPoolOHLCV":
+                self.answers[name] = []
+            elif args["pool_address"] == "offline":
+                self.answers[name] = ConnectionResetError("reset")  # still failing after the retries
             else:
                 self.answers[name] = answers[name]
             return await super().call_tool(name, args)
@@ -529,14 +537,193 @@ def test_one_broken_pool_does_not_stop_the_watchlist(monkeypatch: pytest.MonkeyP
             return None
 
     monkeypatch.setattr(signal_agent, "dexpaprika", Session)
-    monkeypatch.setenv("SIGNAL_POOLS", "base:bad,base:good")
+    monkeypatch.setenv("SIGNAL_POOLS", "base:bad,base:nocandles,base:offline,base:good")
     monkeypatch.delenv("LLM_MODEL", raising=False)
     run(signal_agent.main())
     out = capsys.readouterr().out
-    assert "base:bad skipped" in out and "A/B on base: HOLD" in out
+    assert "base:bad skipped: the latest rsi has no value yet" in out
+    assert "base:nocandles skipped: no 1h candles" in out
+    assert "base:offline skipped: Could not reach" in out
+    assert "A/B on base: HOLD" in out
 
 
 def test_watchlist_rejects_entries_without_a_network() -> None:
     assert signal_agent.watchlist("base:0xabc, solana:Czf") == [("base", "0xabc"), ("solana", "Czf")]
     with pytest.raises(SystemExit, match="network:pool_address"):
         signal_agent.watchlist("0xabc")
+
+
+def test_temperature_is_dropped_for_models_that_refuse_it() -> None:
+    import httpx2
+    from openai import BadRequestError
+
+    calls: list[dict[str, Any]] = []
+
+    async def create(**request: Any) -> Any:
+        calls.append(request)
+        if "temperature" in request:
+            response = httpx2.Response(400, request=httpx2.Request("POST", "https://x.invalid"))
+            raise BadRequestError("temperature not supported", response=response, body=None)
+        message = SimpleNamespace(content='{"signal": "sell", "reason": "r"}')
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    llm = agentkit.LLM(SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))), "m")
+    assert run(signal_agent.decide(SNAP, llm))["signal"] == "sell"
+    assert "temperature" in calls[0] and "temperature" not in calls[1]
+
+
+# --- round 4 --------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reply", ["", "<think>only thinking</think>"])
+def test_an_empty_reply_leaves_no_empty_assistant_message(reply: str) -> None:
+    llm, _ = scripted_llm([reply])
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    assert "no usable answer" in run(agentkit.chat(FakeMCP({}), llm, messages, [tool("getNetworks")]))
+    assert messages == [{"role": "user", "content": "q"}]
+
+
+def test_tool_calls_that_are_not_functions_are_ignored() -> None:
+    llm, fake = scripted_llm(["answer"])
+    odd = SimpleNamespace(id="c1", type="custom", custom=SimpleNamespace(name="x", input="y"))
+    real = fake.create
+
+    async def with_odd_call(**request: Any) -> Any:
+        reply = await real(**request)
+        if len(fake.requests) == 1:
+            reply.choices[0].message.content, reply.choices[0].message.tool_calls = None, [odd]
+        return reply
+
+    fake.chat.completions.create = with_odd_call
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    assert "no usable answer" in run(agentkit.chat(FakeMCP({}), llm, messages, [tool("getNetworks")]))
+
+
+def test_http_errors_from_the_server_are_retried_and_explained() -> None:
+    e = MCPError(INTERNAL_ERROR, agentkit.HTTP_ERROR)
+    assert agentkit.is_transient(e)
+    assert "answered with an HTTP error" in (agentkit.explain(e) or "")
+    assert not agentkit.is_transient(MCPError(INTERNAL_ERROR, "a bug in the tool"))
+
+
+def test_retry_waits_as_long_as_the_server_asks(no_sleep: list[float]) -> None:
+    busy = {"error": {"code": "DP429_RATE_LIMITED", "message": "busy", "retryable": True, "retry_after_seconds": 30}}
+    answers = [busy, [{"id": "base"}]]
+
+    class Limited(FakeMCP):
+        async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
+            self.answers[name] = answers.pop(0)
+            return await super().call_tool(name, args)
+
+    assert run(agentkit.call(Limited({}), "getNetworks", {})) == [{"id": "base"}]
+    assert no_sleep == [30]
+    assert agentkit.backoff(1, 600) == 60  # capped
+
+
+def test_the_key_reaches_the_server_on_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx2
+
+    seen: list[str | None] = []
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.headers.get("authorization"))
+        return httpx2.Response(502, text="bad gateway")
+
+    real = httpx2.AsyncClient
+    monkeypatch.setattr(
+        agentkit.httpx2, "AsyncClient", lambda **kw: real(transport=httpx2.MockTransport(handler), **kw)
+    )
+    monkeypatch.setenv("DEXPAPRIKA_API_KEY", "api_secret")
+
+    async def go() -> None:
+        async with agentkit.dexpaprika(attempts=1):
+            pass
+
+    with pytest.raises(BaseException) as e:
+        run(go())
+    assert agentkit.is_http_error(agentkit.root_cause(e.value))
+    assert seen and set(seen) == {"api_secret"}
+
+
+def test_alert_numbers_tolerate_odd_fields_and_the_link_is_sanitised() -> None:
+    pool = {"id": "0xabc<script>`x` y", "liquidity_usd": "12", "volume_usd_24h": "n/a", "transactions_24h": None}
+    text = pool_radar.message("base", pool, "A/B", lambda v: v)
+    assert "Liquidity $12 · 24h volume $0 · 0 txns" in text
+    assert "https://dexpaprika.com/base/pool/0xabcscriptxy\n" in text
+
+
+def test_radar_stops_paging_without_a_cursor(state: str, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    posting(monkeypatch)
+    no_cursor = {**page(["b"]), "next_cursor": None}
+    mcp = Paged([no_cursor])
+    run(pool_radar.scan(mcp, "base", 0, dict.fromkeys(["old"])))
+    assert len([c for c in mcp.calls if c[0] == "getNetworkPools"]) == 1
+    assert "skipped" not in capsys.readouterr().out
+
+
+def test_radar_remembers_a_bounded_number_of_pools(state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pool_radar, "KEEP", 3)
+    seen = dict.fromkeys(["a", "b", "c", "d", "e"])
+    pool_radar.save_seen(seen)
+    assert list(seen) == ["c", "d", "e"] and json.load(open(state)) == ["c", "d", "e"]
+
+
+def test_a_corrupt_state_file_starts_over(state: str, capsys: Any) -> None:
+    with open(state, "w") as f:
+        f.write("{not json")
+    assert pool_radar.load_seen() == {}
+    assert "unreadable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("error", [agentkit.DexPaprikaError("getPoolDetails", "DP404", "x"), ConnectionResetError()])
+def test_alerts_fall_back_to_token_addresses(error: BaseException) -> None:
+    pool = {"id": "p", "tokens": [{"id": "0x1234567890"}, {"id": "So1111111111"}]}
+    assert run(pool_radar.pair_of(FakeMCP({"getPoolDetails": error}), "base", pool)) == "0x123456/So111111"
+
+
+def test_backoff_between_failed_passes_is_capped() -> None:
+    assert pool_radar.pause(300, 0) == 300
+    assert pool_radar.pause(300, 1) == 600
+    assert pool_radar.pause(300, 5) == pool_radar.MAX_BACKOFF
+    assert pool_radar.pause(10, 1) == 20
+
+
+class Stop(BaseException):
+    pass
+
+
+def watch(monkeypatch: pytest.MonkeyPatch, passes: list[Any]) -> None:
+    """Run pool_radar.main() in watch mode over scripted passes: an int is posted, an exception raised."""
+
+    class Session:
+        async def __aenter__(self) -> FakeMCP:
+            return FakeMCP({})
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    async def fake_scan(*a: Any) -> int:
+        if not passes:  # the script ran out: stop instead of watching forever
+            raise Stop()
+        step = passes.pop(0)
+        if isinstance(step, BaseException):
+            raise step
+        return int(step)
+
+    monkeypatch.setattr(pool_radar, "dexpaprika", Session)
+    monkeypatch.setattr(pool_radar, "scan", fake_scan)
+    monkeypatch.setattr(pool_radar, "load_seen", dict)
+    monkeypatch.setattr("sys.argv", ["pool_radar.py"])
+    run(pool_radar.main())
+
+
+def test_watcher_stops_on_a_config_error_in_its_first_pass(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(agentkit.DexPaprikaError):
+        watch(monkeypatch, [agentkit.DexPaprikaError("getNetworkPools", "DP400_INVALID_NETWORK", "x")])
+
+
+def test_watcher_keeps_going_after_it_has_worked(monkeypatch: pytest.MonkeyPatch) -> None:
+    passes: list[Any] = [0, agentkit.DexPaprikaError("getNetworkPools", "DP402_QUOTA_EXHAUSTED", "x"), 1]
+    with pytest.raises(Stop):  # raised only once all three passes ran
+        watch(monkeypatch, passes)
+    assert passes == []
