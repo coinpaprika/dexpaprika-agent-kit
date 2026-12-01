@@ -65,11 +65,12 @@ def message(network: str, pool: dict[str, Any], pair: str, quote: Callable[[str]
     )
 
 
-def send(url: str, body: dict[str, Any], where: str) -> str:
-    """POST one message. Returns "ok", "retry" (worth another pass) or "drop" (this message never will).
+def send(url: str, body: dict[str, Any], where: str) -> bool:
+    """POST one message. True if it went out; False if it is worth another try later (a rate limit,
+    a server error or the network).
 
-    A destination that rejects the request itself (a wrong URL, token or Telegram chat id) ends the
-    run: otherwise every pool would be marked as handled while nothing gets posted.
+    Any other refusal (a wrong URL, token or Telegram chat id) ends the run: otherwise every pool
+    would be marked as handled while nothing gets posted.
     """
     req = urllib.request.Request(
         url,
@@ -79,24 +80,24 @@ def send(url: str, body: dict[str, Any], where: str) -> str:
     )
     try:
         urllib.request.urlopen(req, timeout=15).close()
-        return "ok"
+        return True
     except urllib.error.HTTPError as e:  # the URL holds the bot token or webhook secret: never print it
-        if e.code in (400, 401, 403, 404):
-            raise SystemExit(
-                f"{where} rejected the post (HTTP {e.code}): check its URL, token or chat id in .env."
-            ) from None
-        print(f"  {where} post failed: HTTP {e.code}")
-        return "retry" if e.code == 429 or e.code >= 500 else "drop"
+        if e.code == 429 or e.code >= 500:
+            print(f"  {where} post failed: HTTP {e.code}. Trying again next pass.")
+            return False
+        raise SystemExit(
+            f"{where} rejected the post (HTTP {e.code}): check its URL, token or chat id in .env."
+        ) from None
     except OSError as e:
-        print(f"  {where} post failed: {type(e).__name__}")
-        return "retry"
+        print(f"  {where} post failed: {type(e).__name__}. Trying again next pass.")
+        return False
 
 
 async def post(network: str, pool: dict[str, Any], pair: str) -> bool:
     """Send one alert wherever the environment says. False means try this pool again next pass."""
     discord = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     tg_token, tg_chat = os.getenv("TELEGRAM_BOT_TOKEN", "").strip(), os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    results = []
+    results: list[bool] = []
     if discord:  # code spans and no mentions: a symbol like "@everyone" stays text
         text = message(network, pool, pair, lambda s: f"`{s}`")
         body: dict[str, Any] = {"content": text[:2000], "allowed_mentions": {"parse": []}}
@@ -114,7 +115,7 @@ async def post(network: str, pool: dict[str, Any], pair: str) -> bool:
     if not results:
         print(message(network, pool, pair, lambda s: s) + "\n")
     # A destination that failed gets this pool again next pass, so one that worked may see it twice.
-    return "retry" not in results
+    return all(results)
 
 
 def load_seen() -> dict[str, None]:
@@ -154,9 +155,13 @@ async def new_pools(mcp: Tools, network: str, seen: dict[str, None]) -> list[dic
         if cursor:
             args["cursor"] = cursor
         page = await call(mcp, "getNetworkPools", args)
-        pools += page["results"]
+        rows = page.get("results") if isinstance(page, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError(f"getNetworkPools answered without a results list: {clean(page, 120)}")
+        rows = [p for p in rows if isinstance(p, dict) and p.get("id")]  # a row without an id cannot be tracked
+        pools += rows
         cursor = page.get("next_cursor")
-        if not seen or any(p["id"] in seen for p in page["results"]) or not page.get("has_next_page") or not cursor:
+        if not seen or any(p["id"] in seen for p in rows) or not page.get("has_next_page") or not cursor:
             break  # a first pass needs one page; later passes stop at the first pool already seen
     else:
         print(
@@ -203,7 +208,9 @@ async def scan(mcp: Tools, network: str, floor: float, seen: dict[str, None], la
     for pool in reversed(fresh):
         if num(pool.get("liquidity_usd")) >= floor:
             if not await post(network, pool, await pair_of(mcp, network, pool)):
-                continue  # not marked as seen, so the next pass tries it again
+                # Rate-limited or down: stop here. This pool and the newer ones stay unseen, so the
+                # next pass tries them again, instead of hitting the limit once per pool now.
+                break
             posted += 1
         if pool["id"] not in seen:
             seen[pool["id"]] = None

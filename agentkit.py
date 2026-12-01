@@ -291,6 +291,9 @@ async def openai_tools(mcp: Client, only: list[str]) -> list[dict[str, Any]]:
             schema = {k: v for k, v in t.input_schema.items() if k != "$schema"}
             function = {"name": t.name, "description": t.description or "", "parameters": schema}
             out.append({"type": "function", "function": function})
+    missing = sorted(set(only) - {t.name for t in tools})
+    if missing:  # renamed or retired on the server: say so rather than quietly offer fewer tools
+        print(f"Not on the server, so not offered to the model: {', '.join(missing)}", file=sys.stderr)
     return out
 
 
@@ -309,6 +312,11 @@ async def run_tool(mcp: Tools, name: str, arguments: str | None, allowed: set[st
         return fit(await call(mcp, name, args))
     except DexPaprikaError as e:  # the model's to fix: wrong id, missing key, bad argument
         return f"error: {e}" + (f" Fallback tool: {e.fallback_tool}." if e.fallback_tool else "")
+
+
+def as_data(text: str) -> str:
+    """A tool result marked as data for the model. A closing tag inside it cannot end the block early."""
+    return "<tool_result>\n" + text.replace("</tool_result", "<\\/tool_result") + "\n</tool_result>"
 
 
 DROPPED = "[earlier result dropped to fit the context. Call the tool again if you still need it.]"
@@ -393,18 +401,23 @@ async def chat(
                     if on_tool:
                         on_tool(name, arguments)
                     text = await run_tool(mcp, name, arguments, allowed)
-                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": text})
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": as_data(text)})
     except BaseException:
         del messages[start:]  # no half-finished tool calls left behind
         raise
     return "No answer."  # not reached: the final round offers no tools
 
 
-def forget_tool_results(messages: list[dict[str, Any]]) -> None:
-    """Shrink earlier tool results once they have been answered, so a long chat fits the context."""
+def forget_tool_results(messages: list[dict[str, Any]], keep_turns: int = 10) -> None:
+    """Shrink a long chat to fit the context: answered tool results become a stub, and only the
+    last `keep_turns` questions are kept, whole, after any leading system message."""
     for m in messages:
         if m.get("role") == "tool":
             m["content"] = "[used in an earlier answer]"
+    first = 1 if messages and messages[0].get("role") == "system" else 0
+    questions = [i for i, m in enumerate(messages) if i >= first and m.get("role") == "user"]
+    if len(questions) > keep_turns:  # cut at a question, so no tool reply loses its call
+        del messages[first : questions[-keep_turns]]
 
 
 # --- running a script -------------------------------------------------------------------------

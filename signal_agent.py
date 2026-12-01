@@ -17,6 +17,7 @@ Settings (environment or .env):
 """
 
 import json
+import math
 import os
 from typing import Any
 
@@ -55,6 +56,11 @@ Use only the numbers given. Mixed or weak evidence means hold."""
 POOL_ERRORS = (DexPaprikaError, MCPError, *NETWORK_ERRORS, ValueError, KeyError, TypeError, AttributeError, IndexError)
 
 
+def is_number(v: Any) -> bool:
+    """A real, finite number: not a bool, not NaN, not infinity."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
 def watchlist(spec: str) -> list[tuple[str, str]]:
     """Parse SIGNAL_POOLS, or exit with one line saying which entry is wrong."""
     pools = []
@@ -91,7 +97,7 @@ async def snapshot(mcp: Tools, network: str, pool: str, interval: str) -> dict[s
         if not series.get("data"):
             raise ValueError(f"no {ind} data yet for this pool at {interval}")
         latest = series["data"][-1]
-        values = {k: round(v, 6) for k, v in latest.items() if isinstance(v, (int, float)) and k != "timestamp"}
+        values = {k: round(v, 6) for k, v in latest.items() if k != "timestamp" and is_number(v)}
         missing = [k for k in NEEDED[ind] if k not in values]
         if missing:
             raise ValueError(f"the latest {ind} has no {', '.join(missing)} yet")
@@ -107,7 +113,7 @@ async def snapshot(mcp: Tools, network: str, pool: str, interval: str) -> dict[s
             "rationale": why,
         },
     )
-    if not candles or not isinstance(candles[-1].get("close"), (int, float)):
+    if not candles or not is_number(candles[-1].get("close")):
         raise ValueError(f"no {interval} candles in the last 24 hours")
     out["price"] = round(candles[-1]["close"], 6)  # the newest candle, which may still be open
     return out
@@ -165,7 +171,7 @@ async def decide(s: dict[str, Any], llm: LLM | None) -> dict[str, str]:
         answer = parse_signal(reply.choices[0].message.content or "") if reply.choices else None
         problem = "the model's answer was not one of buy, sell or hold"
     except (APIError, AttributeError, TypeError) as e:  # an API failure or a reply in an odd shape
-        answer, problem = None, f"the model API failed ({type(e).__name__})"
+        answer, problem = None, f"the model API failed: {type(e).__name__} {clean(e, 100)}"
     if answer:
         return answer
     fallback = rule(s)

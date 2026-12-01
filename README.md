@@ -46,8 +46,7 @@ SOL/USDC on solana: HOLD  RSI 61.5 is between 30 and 70: no extreme to act on.
 Without a model it applies a plain rule: buy when RSI is under 30 and the MACD histogram is
 positive, sell when RSI is over 70 and the histogram is negative, otherwise hold. Both conditions
 have to hold at once, so most runs print HOLD; a BUY or SELL line looks the same with its own reason.
-An extreme RSI on its own is a hold: earlier the same day the first pool printed "RSI 83.8 is
-overbought, but the MACD histogram (+2.812) is still positive".
+An extreme RSI on its own is a hold, and the reason says which condition is missing.
 
 `pool_radar.py` first remembers the pools that already exist, then alerts on every pool created
 after that. Add `--last 2` to also post the two newest existing pools straight away, which is the
@@ -70,7 +69,8 @@ python market_chat.py   # or chat interactively
 
 It prints each tool call to stderr as the model makes it, one line each in the form
 `  > toolName {"argument": "value"}`, so you can see how it gets to the answer. If the model API
-or the network fails, that question ends with one line saying why and the chat goes on.
+or the network fails, that question ends with one line saying why and the chat goes on. A long
+chat keeps its last ten questions, so it stays inside the model's context.
 
 ## How it works
 
@@ -102,7 +102,8 @@ Click **Use this template** on GitHub, or fork. Things people usually change fir
 `python pool_radar.py --once` does one pass and exits. It keeps the pools it has seen in
 `RADAR_STATE_FILE` (default `.pool_radar_seen.json`), so that file has to survive between runs.
 On a runner that starts clean every time, cache or commit it, or every run is a first pass and
-posts nothing. Each pass reads up to 500 new pools, enough for Solana every five minutes.
+posts nothing. Each pass reads up to 500 new pools, enough for Solana every five minutes. If
+Discord or Telegram rate-limits a post, the pass stops there and the next one picks up the rest.
 
 New pools reach the radar about an hour after they are created, because the hosted MCP server
 lists pools the way a free key does. Measured on 1 Dec 2026, the newest pool it listed on Solana
@@ -138,9 +139,7 @@ quotas are on the [pricing page](https://dexpaprika.com/api/pricing), and everyt
 the [docs](https://docs.dexpaprika.com).
 
 On Ollama, start the server with `OLLAMA_CONTEXT_LENGTH=32768` and pick a model with tool calling.
-The descriptions of the tools in `TOOLS` alone are about 25,000 characters, and one answer can add up
-to `TURN_TOOL_CHARS` (24,000) characters of tool results, so the default 4k context is far too small
-and 16k is tight. On a smaller context, lower `MAX_TOOL_CHARS` and `TURN_TOOL_CHARS` in `.env`.
+`.env.example` explains the number and what to lower on a smaller context.
 
 ## Checks
 

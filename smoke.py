@@ -39,7 +39,8 @@ async def main() -> None:
         await chat(mcp, llm, messages, tools)
         found = messages[3]["content"]
         check(
-            found.startswith("{") and "pepe" in found.lower(), "market-chat loop: search ran, result reached the model"
+            found.startswith("<tool_result>\n{") and "pepe" in found.lower(),
+            "market-chat loop: search ran, result reached the model",
         )
         check("not available" in messages[5]["content"], "market-chat loop: a tool it was not offered is refused")
 
