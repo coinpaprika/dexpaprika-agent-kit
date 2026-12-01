@@ -324,11 +324,15 @@ def newest(name: str, data: Any) -> Any:
     series = data.get("data") if isinstance(data, dict) else None
     if name not in SERIES_TOOLS or not isinstance(series, list) or len(series) <= SHOW:
         return data
-    if data.get("has_next_page"):  # a page of a longer range: its last values are not the newest
-        note = f"the last {SHOW} of a {len(series)}-value page, oldest first; later values are on further pages"
+    rest = {k: v for k, v in data.items() if k not in ("has_next_page", "next_cursor")}
+    if data.get("has_next_page"):  # the range held more than one request returns: these stop short of now
+        note = (
+            f"the last {SHOW} of the first {len(series)} values of a longer range, oldest first, so not the "
+            "newest. For newer values use a later start or a longer interval."
+        )
     else:
         note = f"the newest {SHOW} of {len(series)} values, oldest first"
-    return {**data, "data": series[-SHOW:], "note": note}
+    return {**rest, "data": series[-SHOW:], "note": note}
 
 
 async def run_tool(mcp: Tools, name: str, arguments: str | None, allowed: set[str]) -> str:

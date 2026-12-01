@@ -952,9 +952,10 @@ def test_the_model_sees_the_newest_indicator_values() -> None:
 
 
 def test_a_partial_page_is_not_called_the_newest() -> None:
-    page = {"data": [{"value": v} for v in range(100)], "has_next_page": True}
-    note = agentkit.newest("getPoolIndicator", page)["note"]
-    assert "newest" not in note and "later values are on further pages" in note
+    page = {"data": [{"value": v} for v in range(100)], "has_next_page": True, "next_cursor": "c"}
+    shown = agentkit.newest("getPoolIndicator", page)
+    assert "not the newest" in shown["note"] and "later start or a longer interval" in shown["note"]
+    assert "next_cursor" not in shown and "has_next_page" not in shown  # the server does not page indicators
 
 
 def test_the_chat_widens_the_window_and_trims_the_answer() -> None:
@@ -990,4 +991,11 @@ def test_a_long_model_reason_is_capped() -> None:
 def test_an_empty_last_says_why(state: str, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
     posting(monkeypatch)
     run(pool_radar.scan(Paged([mixed(["b", "a"], {"a", "b"})]), "base", 5000, {}, last=2))
-    assert "Try RADAR_MIN_LIQUIDITY=0" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "None of them has $5,000 of liquidity" in out and "Try RADAR_MIN_LIQUIDITY=0" in out
+
+
+def test_no_last_means_no_last_message(state: str, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    posting(monkeypatch)
+    run(pool_radar.scan(Paged([mixed(["b", "a"], {"a", "b"})]), "base", 5000, {}))
+    assert "--last" not in capsys.readouterr().out
