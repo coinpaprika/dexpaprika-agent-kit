@@ -36,14 +36,19 @@ python pool_radar.py        # no keys; alerts print in the terminal
 `signal_agent.py` prints one line per pool, then the numbers behind it (a run on 1 Dec 2026):
 
 ```
-USDC/WETH on ethereum: HOLD  RSI 85 with MACD histogram +3.805 gives no clear signal.
-  price 1713.630609  rsi 84.834047  macd hist 3.80464  bbands 1612.166369 / 1734.108223
-SOL/USDC on solana: HOLD  RSI 76 with MACD histogram +0.04031 gives no clear signal.
-  price 73.883097  rsi 76.120942  macd hist 0.040309  bbands 70.037882 / 74.826783
+USDC/WETH on ethereum: HOLD  RSI 84 is overbought, but the MACD histogram (+2.812) is still rising.
+  price 1705.176982  rsi 83.755469  macd hist 2.812181  bbands 1616.339038 / 1738.128402
+SOL/USDC on solana: HOLD  RSI 74 is overbought, but the MACD histogram (+0.01265) is still rising.
+  price 73.395798  rsi 74.205143  macd hist 0.012653  bbands 70.205713 / 74.953685
 ```
 
-`pool_radar.py` first remembers the pools that already exist and posts nothing, then alerts on
-every pool created after that. A real alert from a run on Base, 1 Dec 2026:
+Without a model it applies a plain rule: buy when RSI is under 30 and the MACD histogram has
+turned positive, sell when RSI is over 70 and it has turned negative, otherwise hold. An extreme
+RSI on its own is a hold, which is why both pools above hold while their momentum still rises.
+
+`pool_radar.py` first remembers the pools that already exist, then alerts on every pool created
+after that. Add `--last 2` to also post the two newest existing pools straight away, which is the
+quickest way to see a webhook work. A real alert from a run on Base, 1 Dec 2026:
 
 ```
 New pool on base: WETH/KOIN on Uniswap V2
@@ -60,7 +65,8 @@ python market_chat.py "What are the top 3 WETH pools on Ethereum by 24h volume?"
 python market_chat.py   # or chat interactively
 ```
 
-It prints each tool call as the model makes it, so you can see how it gets to the answer.
+It prints each tool call as the model makes it, so you can see how it gets to the answer. If the
+model API or the network fails, that question ends with one line saying why and the chat goes on.
 
 ## How it works
 
@@ -94,8 +100,9 @@ Click **Use this template** on GitHub, or fork. Things people usually change fir
 On a runner that starts clean every time, cache or commit it, or every run is a first pass and
 posts nothing. Each pass reads up to 500 new pools, enough for Solana every five minutes.
 
-New pools reach the radar about an hour after they are created: the hosted MCP server lists pools
-the way a free key does. To alert as soon as a pool is indexed, call
+New pools reach the radar about an hour after they are created, because the hosted MCP server
+lists pools the way a free key does. Measured on 1 Dec 2026, the newest pool it listed on Solana
+and on Base was 60 minutes old. To alert as soon as a pool is indexed, call
 `https://api-pro.dexpaprika.com/networks/{network}/pools/search` with a Dev, Pro or Enterprise
 key ([plans](https://dexpaprika.com/api/pricing)).
 
@@ -135,10 +142,12 @@ them picks the wrong tools.
 ```bash
 pip install -r requirements-dev.txt
 pytest          # offline: the tool loop, alerts, signals and error handling, no network or keys
+mypy .          # types
 python smoke.py # live: every agent's DexPaprika calls against the real server, no keys
 ```
 
-CI runs the offline tests on every push and pull request, and the live check on `main`. In this
+CI runs ruff, mypy and the offline tests on every push and pull request, and the live check on
+pushes to `main`. In this
 repo the live check also runs every morning, so a change on the server side shows up here before
 it shows up in your copy.
 

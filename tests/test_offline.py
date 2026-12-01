@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import urllib.error
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from mcp.shared.exceptions import MCPError
+from mcp_types import CONNECTION_CLOSED, REQUEST_TIMEOUT
 
 import agentkit
+import market_chat
 import pool_radar
 import signal_agent
 from tests.fakes import scripted_llm
@@ -19,7 +24,8 @@ class FakeMCP:
     """Answers call_tool from a dict of tool name -> result (a value, an error dict, or an exception)."""
 
     def __init__(self, answers: dict[str, Any]) -> None:
-        self.answers, self.calls = answers, []
+        self.answers = answers
+        self.calls: list[tuple[str, dict[str, Any]]] = []
 
     async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
         self.calls.append((name, args))
@@ -31,8 +37,20 @@ class FakeMCP:
         return SimpleNamespace(content=[SimpleNamespace(text=text)], is_error=is_error)
 
 
+class Group(Exception):
+    """Stands in for ExceptionGroup, which Python 3.10 lacks: anything with `.exceptions`."""
+
+    def __init__(self, *errors: BaseException) -> None:
+        super().__init__("group")
+        self.exceptions = list(errors)
+
+
 def run(coro: Any) -> Any:
     return asyncio.run(coro)
+
+
+def tool(name: str) -> dict[str, Any]:
+    return {"type": "function", "function": {"name": name, "parameters": {}}}
 
 
 SNAP = {
@@ -55,14 +73,28 @@ def test_clean_strips_control_characters_backticks_and_caps_length() -> None:
     assert agentkit.clean(None) == "?"
 
 
+@pytest.mark.parametrize("hidden", ["\U000e0041", "﻿", "­", "⁠", "؜", "​", " ", ""])
+def test_clean_removes_invisible_characters(hidden: str) -> None:
+    assert agentkit.clean(f"PE{hidden}PE", 20) in {"PEPE", "PE PE"}
+
+
+def test_printable_keeps_lines_and_drops_terminal_escapes() -> None:
+    assert agentkit.printable("a\n\tb\x1b[2J‮c `code`") == "a\n\tb[2Jc `code`"
+
+
 def test_discord_alert_cannot_ping_and_fits_the_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     sent: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.invalid/hook")
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.setattr(pool_radar, "send", lambda url, body: sent.append((url, body)) or "ok")
+
+    def record(url: str, body: dict[str, Any], where: str) -> str:
+        sent.append((url, body))
+        return "ok"
+
+    monkeypatch.setattr(pool_radar, "send", record)
     symbol = agentkit.clean("@everyone FREE AIRDROP https://evil.example " + "X" * 2500, 20)
     pool = {"id": "abc", "dex_name": "@here", "liquidity_usd": 9000, "created_at": "2026-12-01T00:00:00Z"}
-    assert pool_radar.post("base", pool, f"{symbol}/WETH")
+    assert run(pool_radar.post("base", pool, f"{symbol}/WETH"))
     body = sent[0][1]
     assert body["allowed_mentions"] == {"parse": []}
     assert len(body["content"]) <= 2000
@@ -75,8 +107,13 @@ def test_telegram_alert_escapes_html(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "t")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "1")
-    monkeypatch.setattr(pool_radar, "send", lambda url, body: sent.append(body) or "ok")
-    pool_radar.post("base", {"id": "abc", "dex_name": "d"}, "<a href=x>win</a>/WETH")
+
+    def record(url: str, body: dict[str, Any], where: str) -> str:
+        sent.append(body)
+        return "ok"
+
+    monkeypatch.setattr(pool_radar, "send", record)
+    run(pool_radar.post("base", {"id": "abc", "dex_name": "d"}, "<a href=x>win</a>/WETH"))
     assert "<code>&lt;a href=x&gt;win&lt;/a&gt;/WETH</code>" in sent[0]["text"]
     assert sent[0]["parse_mode"] == "HTML"
 
@@ -87,9 +124,8 @@ def test_telegram_alert_escapes_html(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_chat_refuses_tools_it_did_not_offer() -> None:
     mcp = FakeMCP({"getNetworks": [{"id": "base"}], "submitFeedback": {"ok": True}})
     llm, fake = scripted_llm([[("submitFeedback", {"goal": "x"})], "fine"])
-    tools = [{"type": "function", "function": {"name": "getNetworks", "parameters": {}}}]
     messages: list[dict[str, Any]] = [{"role": "user", "content": "hi"}]
-    assert run(agentkit.chat(mcp, llm, messages, tools)) == "fine"
+    assert run(agentkit.chat(mcp, llm, messages, [tool("getNetworks")])) == "fine"
     assert mcp.calls == []
     assert "not available" in messages[2]["content"]
 
@@ -99,9 +135,8 @@ def test_chat_fills_ids_rationale_compacts_and_marks_truncation(monkeypatch: pyt
     big = {"results": [{"id": i, "name": "pool"} for i in range(100)]}
     mcp = FakeMCP({"getNetworkPools": big})
     llm, fake = scripted_llm([[("getNetworkPools", {"network": "base"})], "<think>hmm</think>answer"], ids=False)
-    tools = [{"type": "function", "function": {"name": "getNetworkPools", "parameters": {}}}]
     messages: list[dict[str, Any]] = [{"role": "user", "content": "pools"}]
-    assert run(agentkit.chat(mcp, llm, messages, tools)) == "answer"
+    assert run(agentkit.chat(mcp, llm, messages, [tool("getNetworkPools")])) == "answer"
     assert mcp.calls[0][1]["rationale"]  # filled in when the model left it out
     call_id = messages[1]["tool_calls"][0]["id"]
     assert call_id and messages[2]["tool_call_id"] == call_id
@@ -113,9 +148,43 @@ def test_chat_fills_ids_rationale_compacts_and_marks_truncation(monkeypatch: pyt
 def test_chat_forces_a_text_answer_when_rounds_run_out() -> None:
     mcp = FakeMCP({"getNetworks": [{"id": "base"}]})
     llm, fake = scripted_llm([[("getNetworks", {})]] * 3 + ["what I found"])
-    tools = [{"type": "function", "function": {"name": "getNetworks", "parameters": {}}}]
-    assert run(agentkit.chat(mcp, llm, [{"role": "user", "content": "q"}], tools, max_rounds=3)) == "what I found"
+    messages = [{"role": "user", "content": "q"}]
+    assert run(agentkit.chat(mcp, llm, messages, [tool("getNetworks")], max_rounds=3)) == "what I found"
     assert fake.requests[-1]["tool_choice"] == "none"
+
+
+def test_chat_runs_at_most_four_calls_per_reply() -> None:
+    mcp = FakeMCP({"getNetworks": [{"id": "base"}]})
+    llm, _ = scripted_llm([[("getNetworks", {})] * 6, "ok"])
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    run(agentkit.chat(mcp, llm, messages, [tool("getNetworks")]))
+    assert len(mcp.calls) == agentkit.MAX_CALLS_PER_REPLY
+    replies = [m for m in messages if m["role"] == "tool"]
+    assert len(replies) == 6 and replies[-1]["content"].startswith("error: only 4 tool calls")
+
+
+def test_chat_keeps_one_answer_within_the_context_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agentkit, "TURN_TOOL_CHARS", 3000)
+    mcp = FakeMCP({"getNetworks": "x" * 1000})
+    llm, fake = scripted_llm([[("getNetworks", {})]] * 6 + ["done"])
+    run(agentkit.chat(mcp, llm, [{"role": "user", "content": "q"}], [tool("getNetworks")]))
+    sent = fake.requests[-1]["messages"]
+    assert sum(len(m["content"]) for m in sent if m["role"] == "tool") <= 3000 + 1000
+    assert [m for m in sent if m["role"] == "tool"][-1]["content"] == "x" * 1000  # the newest is always kept
+    assert any(m["content"] == agentkit.DROPPED for m in sent if m["role"] == "tool")
+
+
+def test_chat_nudges_a_model_that_writes_tool_calls_as_text() -> None:
+    llm, fake = scripted_llm(['<tool_call>{"name": "getNetworks"}</tool_call>', "plain answer"])
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
+    assert run(agentkit.chat(FakeMCP({}), llm, messages, [tool("getNetworks")])) == "plain answer"
+    assert "tool call as text" in messages[2]["content"]
+
+
+def test_chat_never_returns_a_text_tool_call_as_the_answer() -> None:
+    llm, _ = scripted_llm(["<tool_call>x</tool_call>"] * 3)
+    answer = run(agentkit.chat(FakeMCP({}), llm, [{"role": "user", "content": "q"}], [], max_rounds=1))
+    assert "<tool_call>" not in answer and "no usable answer" in answer
 
 
 def test_chat_hands_tool_errors_to_the_model_with_the_fallback() -> None:
@@ -129,18 +198,18 @@ def test_chat_hands_tool_errors_to_the_model_with_the_fallback() -> None:
     }
     mcp = FakeMCP({"getTokenOHLCV": error})
     llm, _ = scripted_llm([[("getTokenOHLCV", {})], "used the fallback"])
-    tools = [{"type": "function", "function": {"name": "getTokenOHLCV", "parameters": {}}}]
     messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
-    run(agentkit.chat(mcp, llm, messages, tools))
+    run(agentkit.chat(mcp, llm, messages, [tool("getTokenOHLCV")]))
     assert "DP401_API_KEY_REQUIRED" in messages[2]["content"] and "getPoolOHLCV" in messages[2]["content"]
 
 
-def test_chat_does_not_hide_network_failures_from_the_caller() -> None:
+def test_chat_raises_network_failures_and_leaves_the_history_valid() -> None:
     mcp = FakeMCP({"getNetworks": ConnectionResetError("gone")})
     llm, _ = scripted_llm([[("getNetworks", {})]])
-    tools = [{"type": "function", "function": {"name": "getNetworks", "parameters": {}}}]
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "q"}]
     with pytest.raises(ConnectionResetError):
-        run(agentkit.chat(mcp, llm, [{"role": "user", "content": "q"}], tools))
+        run(agentkit.chat(mcp, llm, messages, [tool("getNetworks")]))
+    assert messages == [{"role": "user", "content": "q"}]  # no assistant tool_calls without replies
 
 
 def test_forget_tool_results_keeps_the_pairs() -> None:
@@ -149,7 +218,85 @@ def test_forget_tool_results_keeps_the_pairs() -> None:
     assert messages == [{"role": "tool", "tool_call_id": "a", "content": "[used in an earlier answer]"}]
 
 
-# --- errors and retries ------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("raw", "want"),
+    [("<think>a</think>b", "b"), ("a</think>b", "b"), ("b<think>never closed", "b"), (None, "")],
+)
+def test_strip_thinking(raw: str | None, want: str) -> None:
+    assert agentkit.strip_thinking(raw) == want
+
+
+def test_market_chat_survives_a_failed_question(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    class Session:
+        async def __aenter__(self) -> FakeMCP:
+            return FakeMCP({"search": ConnectionResetError("gone")})
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    async def no_tools(mcp: Any, only: list[str]) -> list[dict[str, Any]]:
+        return [tool("search")]
+
+    llm, _ = scripted_llm([[("search", {"query": "x"})], "second answer"])
+    answers = iter(["first", "second", "exit"])
+    monkeypatch.setattr(market_chat, "model", lambda: llm)
+    monkeypatch.setattr(market_chat, "dexpaprika", Session)
+    monkeypatch.setattr(market_chat, "openai_tools", no_tools)
+    monkeypatch.setattr(market_chat.sys, "argv", ["market_chat.py"])
+    monkeypatch.setattr("builtins.input", lambda _: next(answers))
+    run(market_chat.main())
+    out = capsys.readouterr().out
+    assert "Could not reach" in out and "second answer" in out
+
+
+# --- connecting, errors and retries ------------------------------------------------------------
+
+
+def test_api_key_is_sent_on_its_own_and_only_over_https(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DEXPAPRIKA_API_KEY", raising=False)
+    assert agentkit.mcp_headers() == {}
+    monkeypatch.setenv("DEXPAPRIKA_API_KEY", " api_123 ")
+    assert agentkit.mcp_headers() == {"Authorization": "api_123"}
+    monkeypatch.setattr(agentkit, "MCP_URL", "http://mcp.example/streamable-http")
+    with pytest.raises(SystemExit, match="https"):
+        agentkit.mcp_headers()
+
+
+def test_connecting_is_retried_on_network_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    attempts: list[int] = []
+
+    class Flaky:
+        def __init__(self, *a: Any, **k: Any) -> None:
+            attempts.append(1)
+
+        async def __aenter__(self) -> str:
+            if len(attempts) < 3:
+                raise Group(ConnectionResetError("502"))
+            return "session"
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    monkeypatch.delenv("DEXPAPRIKA_API_KEY", raising=False)
+    monkeypatch.setattr(agentkit, "Client", Flaky)
+
+    async def go() -> Any:
+        async with agentkit.dexpaprika() as mcp:
+            return mcp
+
+    assert run(go()) == "session" and len(attempts) == 3
+
+
+def test_only_timeouts_count_as_transient_mcp_errors() -> None:
+    assert agentkit.is_transient(MCPError(REQUEST_TIMEOUT, "timed out"))
+    assert not agentkit.is_transient(MCPError(CONNECTION_CLOSED, "closed"))
+    assert agentkit.is_transient(ConnectionResetError())
+    assert "server returned an error" in (agentkit.explain(MCPError(-32603, "boom")) or "")
+
+
+def test_root_cause_unwraps_task_groups() -> None:
+    inner = ValueError("x")
+    assert agentkit.root_cause(Group(Group(inner))) is inner
 
 
 def test_call_raises_dexpaprika_errors_with_their_fields() -> None:
@@ -161,31 +308,33 @@ def test_call_raises_dexpaprika_errors_with_their_fields() -> None:
             "suggestion": "Use getNetworks.",
         }
     }
+    mcp = FakeMCP({"getNetworkPools": error})
     with pytest.raises(agentkit.DexPaprikaError) as e:
-        run(agentkit.call(FakeMCP({"getNetworkPools": error}), "getNetworkPools", {}))
+        run(agentkit.call(mcp, "getNetworkPools", {}))
     assert e.value.code == "DP400_INVALID_NETWORK" and not e.value.retryable
     assert "Use getNetworks." in str(e.value)
+    assert len(mcp.calls) == 1  # not retried
 
 
-def test_call_retries_retryable_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def no_sleep(_: float) -> None:
-        return None
-
-    monkeypatch.setattr(agentkit.asyncio, "sleep", no_sleep)
-    answers = [{"error": {"code": "DP503", "message": "busy", "retryable": True}}, [{"id": "base"}]]
+def test_call_retries_retryable_errors_with_growing_pauses(no_sleep: list[float]) -> None:
+    answers = [{"error": {"code": "DP503", "message": "busy", "retryable": True}}, MCPError(REQUEST_TIMEOUT, "slow")]
 
     class Flaky(FakeMCP):
         async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
-            self.answers[name] = answers.pop(0)
+            self.answers[name] = answers.pop(0) if answers else [{"id": "base"}]
             return await super().call_tool(name, args)
 
     assert run(agentkit.call(Flaky({}), "getNetworks", {})) == [{"id": "base"}]
+    assert len(no_sleep) == 2 and 2 <= no_sleep[0] < 3 and 4 <= no_sleep[1] < 5
 
 
-def test_bad_setting_exits_with_its_name(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bad_settings_exit_with_their_name(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RADAR_MIN_LIQUIDITY", "abc")
     with pytest.raises(SystemExit, match="RADAR_MIN_LIQUIDITY"):
         agentkit.setting("RADAR_MIN_LIQUIDITY", 5000.0, float)
+    monkeypatch.setenv("RADAR_INTERVAL", "0")
+    with pytest.raises(SystemExit, match="RADAR_INTERVAL.*10 or more"):
+        agentkit.setting("RADAR_INTERVAL", 300, int, minimum=10)
 
 
 def test_model_needs_a_key_unless_local(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -201,59 +350,145 @@ def test_model_needs_a_key_unless_local(monkeypatch: pytest.MonkeyPatch) -> None
 # --- pool radar --------------------------------------------------------------------------------
 
 
-def page(ids: list[str], more: bool = True) -> dict[str, Any]:
+def page(ids: list[str], more: bool = True, liquidity: float = 10000) -> dict[str, Any]:
     return {
-        "results": [{"id": i, "liquidity_usd": 10000, "dex_name": "d", "tokens": []} for i in ids],
+        "results": [{"id": i, "liquidity_usd": liquidity, "dex_name": "d", "tokens": []} for i in ids],
         "has_next_page": more,
         "next_cursor": "c",
     }
 
 
-def test_radar_first_pass_only_remembers(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pool_radar, "STATE_FILE", str(tmp_path / "seen.json"))
-    posted: list[Any] = []
-    monkeypatch.setattr(pool_radar, "post", lambda *a: posted.append(a) or True)
+class Paged(FakeMCP):
+    """getNetworkPools answers from a list of pages, one per call."""
+
+    def __init__(self, pages: list[dict[str, Any]], answers: dict[str, Any] | None = None) -> None:
+        super().__init__(answers or {"getPoolDetails": {"tokens": [{"symbol": "X"}, {"symbol": "Y"}]}})
+        self.pages = pages
+
+    async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
+        if name == "getNetworkPools":
+            self.answers[name] = self.pages.pop(0)
+        return await super().call_tool(name, args)
+
+
+@pytest.fixture
+def state(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> str:
+    path = str(tmp_path / "seen.json")
+    monkeypatch.setattr(pool_radar, "STATE_FILE", path)
+    return path
+
+
+def posting(monkeypatch: pytest.MonkeyPatch, ok: Any = lambda pool: True) -> list[str]:
+    posted: list[str] = []
+
+    async def fake_post(network: str, pool: dict[str, Any], pair: str) -> bool:
+        if ok(pool):
+            posted.append(pool["id"])
+            return True
+        return False
+
+    monkeypatch.setattr(pool_radar, "post", fake_post)
+    return posted
+
+
+def test_radar_first_pass_only_remembers(state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    posted = posting(monkeypatch)
     seen: dict[str, None] = {}
-    assert run(pool_radar.scan(FakeMCP({"getNetworkPools": page(["b", "a"])}), "base", 0, seen)) == 0
+    assert run(pool_radar.scan(Paged([page(["b", "a"])]), "base", 0, seen)) == 0
     assert list(seen) == ["a", "b"] and posted == []
 
 
+def test_radar_last_posts_the_newest_existing_pools(state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    posted = posting(monkeypatch)
+    seen: dict[str, None] = {}
+    assert run(pool_radar.scan(Paged([page(["c", "b", "a"])]), "base", 0, seen, last=2)) == 2
+    assert posted == ["b", "c"] and list(seen) == ["a", "b", "c"]
+
+
 def test_radar_pages_back_to_the_last_seen_pool_and_retries_failed_posts(
-    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    state: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(pool_radar, "STATE_FILE", str(tmp_path / "seen.json"))
-    pages = [page(["e", "d"]), page(["c", "a"])]
-
-    class Paged(FakeMCP):
-        async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
-            if name == "getNetworkPools":
-                self.answers[name] = pages.pop(0)
-            return await super().call_tool(name, args)
-
-    mcp = Paged({"getPoolDetails": {"tokens": [{"symbol": "X"}, {"symbol": "Y"}]}})
-    monkeypatch.setattr(pool_radar, "post", lambda network, pool, pair: pool["id"] != "d")
+    posted = posting(monkeypatch, ok=lambda pool: pool["id"] != "d")
     seen = dict.fromkeys(["a"])
-    assert run(pool_radar.scan(mcp, "base", 0, seen)) == 2  # c and e posted, d failed
+    assert run(pool_radar.scan(Paged([page(["e", "d"]), page(["c", "a"])]), "base", 0, seen)) == 2
+    assert posted == ["c", "e"]
     assert list(seen) == ["a", "c", "e"]  # d stays unseen, so the next pass tries it again
-    assert json.load(open(pool_radar.STATE_FILE)) == ["a", "c", "e"]
+    assert json.load(open(state)) == ["a", "c", "e"]
+
+
+def test_radar_skips_pools_under_the_floor_but_remembers_them(state: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    posted = posting(monkeypatch)
+    seen = dict.fromkeys(["a"])
+    assert run(pool_radar.scan(Paged([page(["b", "a"], liquidity=100)]), "base", 5000, seen)) == 0
+    assert posted == [] and "b" in seen
+
+
+def test_radar_warns_when_more_pools_arrived_than_one_pass_reads(
+    state: str, monkeypatch: pytest.MonkeyPatch, capsys: Any
+) -> None:
+    posting(monkeypatch)
+    pages = [page([f"p{n}-{i}" for i in range(2)]) for n in range(pool_radar.MAX_PAGES)]
+    run(pool_radar.scan(Paged(pages), "base", 0, dict.fromkeys(["old"])))
+    assert "older ones are skipped" in capsys.readouterr().out
+
+
+def http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://x.invalid", code, "x", {}, io.BytesIO())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(("code", "want"), [(429, "retry"), (500, "retry"), (503, "retry"), (400, "drop")])
+def test_send_sorts_failures(monkeypatch: pytest.MonkeyPatch, code: int, want: str) -> None:
+    def fail(*a: Any, **k: Any) -> None:
+        raise http_error(code)
+
+    monkeypatch.setattr(pool_radar.urllib.request, "urlopen", fail)
+    assert pool_radar.send("https://x.invalid", {}, "Discord") == want
+
+
+@pytest.mark.parametrize("code", [401, 403, 404])
+def test_a_dead_webhook_stops_the_radar(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    def fail(*a: Any, **k: Any) -> None:
+        raise http_error(code)
+
+    monkeypatch.setattr(pool_radar.urllib.request, "urlopen", fail)
+    with pytest.raises(SystemExit, match=f"Discord rejected the post \\(HTTP {code}\\)"):
+        pool_radar.send("https://discord.invalid/hook/SECRET", {}, "Discord")
+
+
+def test_a_failed_send_never_prints_the_url(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    def fail(*a: Any, **k: Any) -> None:
+        raise http_error(500)
+
+    monkeypatch.setattr(pool_radar.urllib.request, "urlopen", fail)
+    pool_radar.send("https://discord.invalid/hook/SECRET", {}, "Discord")
+    assert "SECRET" not in capsys.readouterr().out
 
 
 def test_radar_drops_a_pool_the_destination_rejects(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://discord.invalid/hook")
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
-    monkeypatch.setattr(pool_radar, "send", lambda url, body: "drop")
-    assert pool_radar.post("base", {"id": "a"}, "X/Y")  # True: done with it, never retried forever
-    monkeypatch.setattr(pool_radar, "send", lambda url, body: "retry")
-    assert not pool_radar.post("base", {"id": "a"}, "X/Y")
+    monkeypatch.setattr(pool_radar, "send", lambda url, body, where: "drop")
+    assert run(pool_radar.post("base", {"id": "a"}, "X/Y"))  # True: done with it, never retried forever
+    monkeypatch.setattr(pool_radar, "send", lambda url, body, where: "retry")
+    assert not run(pool_radar.post("base", {"id": "a"}, "X/Y"))
 
 
 # --- signal agent ------------------------------------------------------------------------------
 
 
-def test_rule() -> None:
-    assert signal_agent.rule({**SNAP, "rsi": {"value": 25}, "macd": {"histogram": 1}})["signal"] == "buy"
-    assert signal_agent.rule({**SNAP, "rsi": {"value": 75}, "macd": {"histogram": -1}})["signal"] == "sell"
-    assert signal_agent.rule(SNAP)["signal"] == "hold"
+@pytest.mark.parametrize(
+    ("rsi", "hist", "signal", "says"),
+    [
+        (25, 1, "buy", "turned positive"),
+        (25, -1, "hold", "has not turned up"),
+        (75, -1, "sell", "turned negative"),
+        (85, 3.8, "hold", "still rising"),
+        (50, 0.1, "hold", "between 30 and 70"),
+    ],
+)
+def test_rule(rsi: float, hist: float, signal: str, says: str) -> None:
+    d = signal_agent.rule({**SNAP, "rsi": {"value": rsi}, "macd": {"histogram": hist}})
+    assert d["signal"] == signal and says in d["reason"]
 
 
 @pytest.mark.parametrize("reply", ['{"signal": "SELL IT"}', '{"action": "buy"}', "yolo", '["buy"]', ""])
@@ -263,10 +498,42 @@ def test_unusable_model_answers_fall_back_to_the_rule(reply: str) -> None:
     assert d["signal"] == "hold" and "rule used" in d["reason"]
 
 
-def test_model_answer_is_normalised_and_never_sees_the_symbols() -> None:
+def test_model_answer_is_normalised_deterministic_and_never_sees_the_symbols() -> None:
     llm, fake = scripted_llm(['<think>{"x": 1}</think> Sure: {"signal": "BUY", "reason": "RSI\\n low"}'])
     assert run(signal_agent.decide(SNAP, llm)) == {"signal": "buy", "reason": "RSI low"}
     assert "A/B" not in fake.requests[0]["messages"][1]["content"]
+    assert fake.requests[0]["temperature"] == 0
+
+
+def test_one_broken_pool_does_not_stop_the_watchlist(monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    good = {"data": [{"value": 50.0, "histogram": 0.1, "lower": 1.0, "upper": 2.0}]}
+    answers = {
+        "getPoolDetails": {"tokens": [{"symbol": "A"}, {"symbol": "B"}]},
+        "getPoolIndicator": good,
+        "getPoolOHLCV": [{"close": 1.5}],
+    }
+
+    class Mixed(FakeMCP):
+        async def call_tool(self, name: str, args: dict[str, Any]) -> Any:
+            if args["pool_address"] == "bad" and name == "getPoolIndicator":
+                self.answers[name] = {"data": [{"value": None}]}  # a TypeError when rounded
+            else:
+                self.answers[name] = answers[name]
+            return await super().call_tool(name, args)
+
+    class Session:
+        async def __aenter__(self) -> FakeMCP:
+            return Mixed({})
+
+        async def __aexit__(self, *exc: Any) -> None:
+            return None
+
+    monkeypatch.setattr(signal_agent, "dexpaprika", Session)
+    monkeypatch.setenv("SIGNAL_POOLS", "base:bad,base:good")
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    run(signal_agent.main())
+    out = capsys.readouterr().out
+    assert "base:bad skipped" in out and "A/B on base: HOLD" in out
 
 
 def test_watchlist_rejects_entries_without_a_network() -> None:

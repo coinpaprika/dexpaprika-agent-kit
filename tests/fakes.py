@@ -15,7 +15,8 @@ from agentkit import LLM
 
 class ScriptedModel:
     def __init__(self, steps: list[Any], ids: bool = True) -> None:
-        self.steps, self.ids, self.requests = list(steps), ids, []
+        self.steps, self.ids = list(steps), ids
+        self.requests: list[dict[str, Any]] = []
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
 
     async def create(self, **request: Any) -> Any:

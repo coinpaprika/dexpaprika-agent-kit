@@ -11,9 +11,22 @@ import json
 import sys
 from datetime import date
 
+from mcp.shared.exceptions import MCPError
 from openai import APIError
 
-from agentkit import chat, dexpaprika, forget_tool_results, model, openai_tools, run
+from agentkit import (
+    NETWORK_ERRORS,
+    DexPaprikaError,
+    chat,
+    clean,
+    dexpaprika,
+    explain,
+    forget_tool_results,
+    model,
+    openai_tools,
+    printable,
+    run,
+)
 
 # The tools the model may use. All are read-only. The server has more (filters, per-DEX lists,
 # swaps); a short list keeps the prompt small enough for local models. Add names to widen it.
@@ -50,12 +63,13 @@ def show(name: str, arguments: str) -> None:
         args = {k: v for k, v in json.loads(arguments or "{}").items() if k != "rationale"}
     except (ValueError, AttributeError):
         args = {}
-    print(f"  > {name} {json.dumps(args, ensure_ascii=False)}", file=sys.stderr)
+    print(f"  > {clean(name, 40)} {clean(json.dumps(args, ensure_ascii=False), 200)}", file=sys.stderr)
 
 
 async def main() -> None:
     llm = model()  # fails with one line before connecting if no model is configured
     question = " ".join(sys.argv[1:]).strip()
+    one_shot = bool(question)
     async with dexpaprika() as mcp:
         tools = await openai_tools(mcp, only=TOOLS)
         messages = [{"role": "system", "content": SYSTEM}]
@@ -69,14 +83,16 @@ async def main() -> None:
                     return
             messages.append({"role": "user", "content": question})
             try:
-                print("\n" + await chat(mcp, llm, messages, tools, on_tool=show))
-            except APIError as e:  # rate limit, wrong model name, bad key: say it and keep the session
-                if len(sys.argv) > 1:
+                print("\n" + printable(await chat(mcp, llm, messages, tools, on_tool=show)))
+            except (APIError, DexPaprikaError, MCPError, *NETWORK_ERRORS) as e:
+                # A rate limit, a bad key or a network blip ends this question, not the session.
+                # chat() has already taken its half-finished steps back out of `messages`.
+                if one_shot:
                     raise
-                print(f"\nThe model API refused the request: {e}")
-                messages.append({"role": "assistant", "content": "(no answer: the model API failed)"})
+                print(f"\n{printable(explain(e) or e)} Ask again, or type exit.")
+                messages.append({"role": "assistant", "content": "(no answer: the request failed)"})
             forget_tool_results(messages)
-            if len(sys.argv) > 1:
+            if one_shot:
                 return
             question = ""
 

@@ -8,7 +8,8 @@ Two connections, both configured from the environment or a .env file next to thi
 
 Everything a tool returns is data from the outside world. Token names and symbols are set by
 whoever creates the token, so this module treats them as untrusted: chat() only runs the tools
-it offered the model, and clean() strips what could do harm when such text is printed or posted.
+it offered the model, and clean() and printable() strip what could do harm when such text is
+printed or posted.
 """
 
 from __future__ import annotations
@@ -16,12 +17,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import sys
+import unicodedata
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, Protocol, TypeVar
 from urllib.parse import urlparse
 
 import httpx2
@@ -29,30 +32,37 @@ from dotenv import load_dotenv
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import MCPError
+from mcp_types import REQUEST_TIMEOUT
 from openai import APIError, AsyncOpenAI
 
 # .env fills in whatever the real environment leaves unset. It is read here, at import, so the
-# settings below see it too.
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+# settings below see it too. The tests set AGENTKIT_DOTENV=0 so your own .env cannot change them.
+if os.getenv("AGENTKIT_DOTENV", "1") != "0":
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 T = TypeVar("T")
 
 
-def setting(name: str, default: T, kind: Callable[[str], T] = str) -> T:  # type: ignore[assignment]
+def setting(name: str, default: T, kind: Callable[[str], T] = str, minimum: float | None = None) -> T:  # type: ignore[assignment]
     """One setting from the environment, or a one-line exit naming the variable if it is malformed."""
     raw = os.getenv(name, "").strip()
     if not raw:
         return default
     try:
-        return kind(raw)
+        value = kind(raw)
     except ValueError:
         kind_name = getattr(kind, "__name__", "value")
         raise SystemExit(f"{name}={raw!r} is not a valid {kind_name}. See .env.example.") from None
+    if minimum is not None and value < minimum:  # type: ignore[operator]
+        raise SystemExit(f"{name}={raw!r} is too small: use {minimum:g} or more.")
+    return value
 
 
 MCP_URL = setting("DEXPAPRIKA_MCP_URL", "https://mcp.dexpaprika.com/streamable-http")
-MCP_TIMEOUT = setting("MCP_TIMEOUT", 60.0, float)  # seconds for one tool call
-MAX_TOOL_CHARS = setting("MAX_TOOL_CHARS", 6000, int)  # per tool result shown to the model
+MCP_TIMEOUT = setting("MCP_TIMEOUT", 60.0, float, minimum=1)  # seconds for one tool call
+MAX_TOOL_CHARS = setting("MAX_TOOL_CHARS", 6000, int, minimum=500)  # per tool result shown to the model
+TURN_TOOL_CHARS = setting("TURN_TOOL_CHARS", 24000, int, minimum=2000)  # all tool results in one answer
+MAX_CALLS_PER_REPLY = 4  # tool calls run from one model reply; the rest are refused
 
 
 class DexPaprikaError(RuntimeError):
@@ -89,25 +99,43 @@ def parse_error(tool: str, text: str) -> DexPaprikaError:
         return DexPaprikaError(tool, "TOOL_ERROR", " ".join(text.split())[:500])
 
 
-# Worth another try: the network, a timeout, or an error the server marks as retryable.
-TRANSIENT = (httpx2.TransportError, TimeoutError, MCPError)
+class Tools(Protocol):
+    """What call() needs from a session: one method. mcp.Client has it, and so does a test fake."""
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], /) -> Any: ...
+
+
+# The network itself failing. A caller that wants to survive an outage catches these.
+NETWORK_ERRORS = (httpx2.TransportError, TimeoutError, ConnectionError, MCPError)
+
+
+def is_transient(e: BaseException) -> bool:
+    """Worth another try: a network failure, a request that timed out, or an error marked retryable."""
+    if isinstance(e, DexPaprikaError):
+        return e.retryable
+    if isinstance(e, MCPError):  # a closed session or a protocol error will not fix itself
+        return e.code == REQUEST_TIMEOUT
+    return isinstance(e, (httpx2.TransportError, TimeoutError, ConnectionError))
+
+
+def backoff(attempt: int) -> float:
+    """Seconds to wait before another try: 2, 4, 8... plus up to a second of jitter."""
+    return 2**attempt + random.random()
+
+
+def mcp_headers() -> dict[str, str]:
+    """The Authorization header when DEXPAPRIKA_API_KEY is set: the key on its own, only over https."""
+    key = os.getenv("DEXPAPRIKA_API_KEY", "").strip()
+    if not key:
+        return {}
+    if urlparse(MCP_URL).scheme != "https":
+        raise SystemExit(f"Not sending DEXPAPRIKA_API_KEY to {MCP_URL}: the URL must start with https://.")
+    return {"Authorization": key}
 
 
 @asynccontextmanager
-async def dexpaprika() -> AsyncIterator[Client]:
-    """An MCP session with the hosted DexPaprika server.
-
-    Most tools work without a key. If DEXPAPRIKA_API_KEY is set, it is sent as the Authorization
-    header, on its own, which unlocks the tools that need a Dev, Pro or Enterprise plan.
-    """
-    key = os.getenv("DEXPAPRIKA_API_KEY", "").strip()
-    if not key:
-        async with Client(MCP_URL, read_timeout_seconds=MCP_TIMEOUT) as client:
-            yield client
-        return
-    if urlparse(MCP_URL).scheme != "https":
-        raise SystemExit(f"Not sending DEXPAPRIKA_API_KEY to {MCP_URL}: the URL must start with https://.")
-    http = httpx2.AsyncClient(headers={"Authorization": key}, timeout=httpx2.Timeout(30, read=MCP_TIMEOUT))
+async def _keyed_client(headers: dict[str, str]) -> AsyncIterator[Client]:
+    http = httpx2.AsyncClient(headers=headers, timeout=httpx2.Timeout(30, read=MCP_TIMEOUT))
     async with (
         http,
         Client(streamable_http_client(MCP_URL, http_client=http), read_timeout_seconds=MCP_TIMEOUT) as client,
@@ -115,11 +143,37 @@ async def dexpaprika() -> AsyncIterator[Client]:
         yield client
 
 
-async def call(mcp: Client, name: str, args: dict[str, Any], attempts: int = 3) -> Any:
+@asynccontextmanager
+async def dexpaprika(attempts: int = 3) -> AsyncIterator[Client]:
+    """An MCP session with the hosted DexPaprika server, retried if connecting fails.
+
+    Most tools work without a key. If DEXPAPRIKA_API_KEY is set, it is sent as the Authorization
+    header, on its own, which unlocks the tools that need a Dev, Pro or Enterprise plan.
+    """
+    headers = mcp_headers()
+    for attempt in range(1, attempts + 1):
+        stack = AsyncExitStack()
+        session: AbstractAsyncContextManager[Client] = (
+            _keyed_client(headers) if headers else Client(MCP_URL, read_timeout_seconds=MCP_TIMEOUT)
+        )
+        try:
+            client = await stack.enter_async_context(session)
+        except Exception as e:
+            await stack.aclose()
+            if attempt == attempts or not is_transient(root_cause(e)):
+                raise
+            await asyncio.sleep(backoff(attempt))
+            continue
+        async with stack:
+            yield client
+        return
+
+
+async def call(mcp: Tools, name: str, args: dict[str, Any], attempts: int = 3) -> Any:
     """Call one tool and return its result, parsed as JSON when it is JSON.
 
-    Raises DexPaprikaError when the tool answers with an error. Network trouble and errors the
-    server marks as retryable are tried again, up to `attempts` times with a growing pause.
+    Raises DexPaprikaError when the tool answers with an error. Network failures, timeouts and
+    errors the server marks as retryable are tried again, up to `attempts` times with a growing pause.
     Every DexPaprika read tool takes a short `rationale`; one is filled in if the caller has none.
     """
     args = {"rationale": f"DexPaprika agent kit calling {name} for its scheduled task.", **args}
@@ -133,21 +187,31 @@ async def call(mcp: Client, name: str, args: dict[str, Any], attempts: int = 3) 
                 return json.loads(text)
             except ValueError:
                 return text
-        except (DexPaprikaError, *TRANSIENT) as e:
-            if attempt == attempts or (isinstance(e, DexPaprikaError) and not e.retryable):
+        except (DexPaprikaError, *NETWORK_ERRORS) as e:
+            if attempt == attempts or not is_transient(e):
                 raise
-            await asyncio.sleep(2**attempt)
+            await asyncio.sleep(backoff(attempt))
 
 
-# Bidirectional overrides, control characters and backticks: what lets a token symbol rewrite a
-# terminal line, break out of a quoted span or hide text.
-_UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f​-‏‪-‮⁦-⁩`]")
+# Control, format (bidi overrides, zero-width, Unicode tags, soft hyphen), surrogate, private-use,
+# unassigned and line/paragraph separator characters: what lets text rewrite a terminal line,
+# hide words or smuggle instructions. Backticks too, so a symbol cannot leave a quoted span.
+_UNSAFE_CATEGORIES = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
+
+
+def _unsafe(ch: str) -> bool:
+    return ch == "`" or unicodedata.category(ch) in _UNSAFE_CATEGORIES
 
 
 def clean(text: Any, limit: int = 32) -> str:
-    """Untrusted text made safe to print or post: one line, no control characters, capped."""
-    s = " ".join(_UNSAFE.sub(" ", str(text or "")).split())
+    """Untrusted text made safe to print or post: one line, no hidden or control characters, capped."""
+    s = " ".join("".join(" " if _unsafe(ch) else ch for ch in str(text or "")).split())
     return (s[: limit - 1] + "…") if len(s) > limit else (s or "?")
+
+
+def printable(text: Any) -> str:
+    """Longer text, such as a model's answer, safe for a terminal: line breaks kept, nothing else hidden."""
+    return "".join(ch if ch in "\n\t" or not _unsafe(ch) or ch == "`" else "" for ch in str(text or ""))
 
 
 # --- the model side ---------------------------------------------------------------------------
@@ -155,7 +219,7 @@ def clean(text: Any, limit: int = 32) -> str:
 
 @dataclass
 class LLM:
-    client: AsyncOpenAI
+    client: Any  # an AsyncOpenAI client, or anything with the same chat.completions.create
     name: str
 
 
@@ -171,17 +235,24 @@ def model() -> LLM:
         raise SystemExit(
             f"LLM_API_KEY is empty for {base or 'api.openai.com'}. Only a local server such as Ollama runs without one."
         )
-    timeout = setting("LLM_TIMEOUT", 120.0, float)
+    timeout = setting("LLM_TIMEOUT", 120.0, float, minimum=1)
     client = AsyncOpenAI(base_url=base, api_key=key or "local", max_retries=3, timeout=timeout)
     return LLM(client, name)
 
 
 _THINK = re.compile(r"<think>.*?</think>", re.S)
+# Tool calls written into the text instead of the tool-calling interface (common in small models).
+_TEXT_TOOL_CALL = re.compile(r"<tool_call>|<\|tool_call|\[TOOL_CALLS\]|<function=")
 
 
 def strip_thinking(text: str | None) -> str:
-    """Reasoning models put their thoughts in <think> tags. Users want the answer."""
-    return _THINK.sub("", text or "").strip()
+    """Reasoning models put their thoughts in <think> tags, sometimes unclosed. Users want the answer."""
+    text = _THINK.sub("", text or "")
+    if "</think>" in text:  # the opening tag was in the prompt template
+        text = text.rsplit("</think>", 1)[1]
+    if "<think>" in text:  # cut off before it closed
+        text = text.split("<think>", 1)[0]
+    return text.strip()
 
 
 def fit(data: Any) -> str:
@@ -207,7 +278,7 @@ async def openai_tools(mcp: Client, only: list[str]) -> list[dict[str, Any]]:
     return out
 
 
-async def run_tool(mcp: Client, name: str, arguments: str | None, allowed: set[str]) -> str:
+async def run_tool(mcp: Tools, name: str, arguments: str | None, allowed: set[str]) -> str:
     """Run one tool call from the model and return what the model should read next."""
     if name not in allowed:  # the model can only use what it was offered, whatever it read
         return f"error: {name} is not available. Use one of: {', '.join(sorted(allowed))}."
@@ -224,8 +295,24 @@ async def run_tool(mcp: Client, name: str, arguments: str | None, allowed: set[s
         return f"error: {e}" + (f" Fallback tool: {e.fallback_tool}." if e.fallback_tool else "")
 
 
+DROPPED = "[earlier result dropped to fit the context. Call the tool again if you still need it.]"
+
+
+def _keep_within_budget(turn: list[dict[str, Any]]) -> None:
+    """Drop the oldest tool results of this answer once together they pass TURN_TOOL_CHARS."""
+    results = [m for m in turn if m.get("role") == "tool"]
+    total = sum(len(m["content"]) for m in results)
+    last_reply = max((i for i, m in enumerate(turn) if m.get("role") == "assistant"), default=-1)
+    older = [m for m in turn[: max(last_reply, 0)] if m.get("role") == "tool"]
+    for m in older:  # the newest round's results are always kept
+        if total <= TURN_TOOL_CHARS:
+            return
+        total -= len(m["content"]) - len(DROPPED)
+        m["content"] = DROPPED
+
+
 async def chat(
-    mcp: Client,
+    mcp: Tools,
     llm: LLM,
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
@@ -236,36 +323,60 @@ async def chat(
 
     `messages` is extended in place, so a caller can keep the conversation going. If the rounds
     run out, the model is asked once more, with tool use turned off, to answer from what it has.
-    Network errors are not handed to the model; they end the call. `on_tool(name, arguments)`
-    is called before each tool runs, for showing what the agent does.
+    Tool results in one answer are kept under TURN_TOOL_CHARS by dropping the oldest. If the model
+    or the network fails, `messages` is put back as it was and the error is raised, so the
+    conversation stays valid for another question. `on_tool(name, arguments)` is called before
+    each tool runs, for showing what the agent does.
     """
     allowed = {t["function"]["name"] for t in tools}
-    for rnd in range(max_rounds + 1):
-        final = rnd == max_rounds
-        reply = await llm.client.chat.completions.create(
-            model=llm.name, messages=messages, tools=tools, tool_choice="none" if final else "auto"
-        )
-        msg = reply.choices[0].message
-        calls = [] if final else (msg.tool_calls or [])
-        # Only the standard fields go back: some providers reject extras such as reasoning.
-        entry: dict[str, Any] = {"role": "assistant", "content": strip_thinking(msg.content) or None}
-        if calls:
-            entry["tool_calls"] = [
-                {
-                    "id": tc.id or f"call_{rnd}_{i}",
-                    "type": "function",
-                    "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"},
-                }
-                for i, tc in enumerate(calls)
-            ]
-        messages.append(entry)
-        if not calls:
-            return entry["content"] or "The model returned no answer. Try again or use a larger model."
-        for tc in entry["tool_calls"]:
-            if on_tool:
-                on_tool(tc["function"]["name"], tc["function"]["arguments"])
-            text = await run_tool(mcp, tc["function"]["name"], tc["function"]["arguments"], allowed)
-            messages.append({"role": "tool", "tool_call_id": tc["id"], "content": text})
+    start = len(messages)
+    try:
+        for rnd in range(max_rounds + 1):
+            final = rnd == max_rounds
+            _keep_within_budget(messages[start:])
+            reply = await llm.client.chat.completions.create(
+                model=llm.name, messages=messages, tools=tools, tool_choice="none" if final else "auto"
+            )
+            msg = reply.choices[0].message if reply.choices else None
+            calls = [] if final or msg is None else (msg.tool_calls or [])
+            # Only the standard fields go back: some providers reject extras such as reasoning.
+            entry: dict[str, Any] = {"role": "assistant", "content": strip_thinking(msg and msg.content) or None}
+            if calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": tc.id or f"call_{rnd}_{i}",
+                        "type": "function",
+                        "function": {"name": tc.function.name, "arguments": tc.function.arguments or "{}"},
+                    }
+                    for i, tc in enumerate(calls)
+                ]
+            messages.append(entry)
+            if not calls:
+                answer = entry["content"] or ""
+                if _TEXT_TOOL_CALL.search(answer) and not final:
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": "That reply wrote a tool call as text, which runs nothing. "
+                            "Call the tool through tool calling, or answer in plain text.",
+                        }
+                    )
+                    continue
+                if not answer or _TEXT_TOOL_CALL.search(answer):
+                    return "The model gave no usable answer. Try again, or use a model with tool-calling support."
+                return answer
+            for i, tc in enumerate(entry["tool_calls"]):
+                name, arguments = tc["function"]["name"], tc["function"]["arguments"]
+                if i >= MAX_CALLS_PER_REPLY:
+                    text = f"error: only {MAX_CALLS_PER_REPLY} tool calls run per reply. Send this one again."
+                else:
+                    if on_tool:
+                        on_tool(name, arguments)
+                    text = await run_tool(mcp, name, arguments, allowed)
+                messages.append({"role": "tool", "tool_call_id": tc["id"], "content": text})
+    except BaseException:
+        del messages[start:]  # no half-finished tool calls left behind
+        raise
     return "No answer."  # not reached: the final round offers no tools
 
 
@@ -286,6 +397,20 @@ def root_cause(e: BaseException) -> BaseException:
     return e
 
 
+def explain(e: BaseException) -> str | None:
+    """One readable line for the failures people actually hit, or None for a real bug."""
+    cause = root_cause(e)
+    if isinstance(cause, DexPaprikaError):
+        return str(cause)
+    if isinstance(cause, MCPError) and not is_transient(cause):
+        return f"The DexPaprika MCP server returned an error: {cause}"
+    if isinstance(cause, NETWORK_ERRORS):
+        return f"Could not reach {MCP_URL}: {cause or type(cause).__name__}"
+    if isinstance(cause, APIError):
+        return f"The model API refused the request: {cause}"
+    return None
+
+
 def run(main: Callable[[], Awaitable[None]]) -> None:
     """Run an agent and turn the usual failures into one readable line instead of a traceback."""
     try:
@@ -296,10 +421,7 @@ def run(main: Callable[[], Awaitable[None]]) -> None:
         cause = root_cause(e)
         if isinstance(cause, SystemExit):
             sys.exit(cause.code)
-        if isinstance(cause, DexPaprikaError):
-            sys.exit(str(cause))
-        if isinstance(cause, TRANSIENT):
-            sys.exit(f"Could not reach {MCP_URL}: {cause or type(cause).__name__}")
-        if isinstance(cause, APIError):
-            sys.exit(f"The model API refused the request: {cause}")
-        raise
+        line = explain(cause)
+        if line is None:
+            raise
+        sys.exit(printable(line))

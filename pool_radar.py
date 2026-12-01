@@ -7,38 +7,39 @@ server lists pools the way a free key does.
 
     python pool_radar.py                      # watch, with settings from .env
     python pool_radar.py --once               # one pass, then exit (for cron)
+    python pool_radar.py --last 3             # also post the 3 newest existing pools now
     RADAR_NETWORK=solana python pool_radar.py
 
 The first pass only remembers the pools that already exist; alerts start with the next one.
+`--last N` posts the newest N of them straight away, which also shows the webhook works.
 The list of pools it has seen lives in RADAR_STATE_FILE, so for cron or CI keep that file
-between runs, or every run is a first pass and posts nothing.
+between runs, or every run is a first pass.
 
 Settings (environment or .env):
     RADAR_NETWORK           network id, default base
     RADAR_MIN_LIQUIDITY     USD floor, default 5000
-    RADAR_INTERVAL          seconds between passes, default 300
+    RADAR_INTERVAL          seconds between passes, default 300, at least 10
     RADAR_STATE_FILE        where seen pools are kept, default .pool_radar_seen.json
     DISCORD_WEBHOOK_URL     post to a Discord channel
     TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID   post to a Telegram chat
 """
 
+import argparse
 import asyncio
 import html
 import json
 import os
 import re
-import sys
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from typing import Any
 
-from mcp import Client
-
-from agentkit import DexPaprikaError, call, clean, dexpaprika, root_cause, run, setting
+from agentkit import DexPaprikaError, Tools, call, clean, dexpaprika, explain, root_cause, run, setting
 
 STATE_FILE = setting("RADAR_STATE_FILE", ".pool_radar_seen.json")
 PAGE_SIZE, MAX_PAGES = 100, 5  # up to 500 new pools per pass, enough for Solana every 5 minutes
+MAX_BACKOFF = 900  # seconds: while the server is down, look again at least every 15 minutes
 WARNING = "New pools are unvetted and many are scams. Not a recommendation."
 
 
@@ -53,8 +54,12 @@ def message(network: str, pool: dict[str, Any], pair: str, quote: Callable[[str]
     )
 
 
-def send(url: str, body: dict[str, Any]) -> str:
-    """POST one message. Returns "ok", "retry" (worth another pass) or "drop" (never going to work)."""
+def send(url: str, body: dict[str, Any], where: str) -> str:
+    """POST one message. Returns "ok", "retry" (worth another pass) or "drop" (this message never will).
+
+    A destination that says the URL or token is wrong ends the run: otherwise every pool would be
+    marked as handled while nothing gets posted.
+    """
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode(),
@@ -65,29 +70,34 @@ def send(url: str, body: dict[str, Any]) -> str:
         urllib.request.urlopen(req, timeout=15).close()
         return "ok"
     except urllib.error.HTTPError as e:  # the URL holds the bot token or webhook secret: never print it
-        print(f"  post failed: HTTP {e.code}")
+        if e.code in (401, 403, 404):
+            raise SystemExit(f"{where} rejected the post (HTTP {e.code}): check the URL or token in .env.") from None
+        print(f"  {where} post failed: HTTP {e.code}")
         return "retry" if e.code == 429 or e.code >= 500 else "drop"
     except OSError as e:
-        print(f"  post failed: {type(e).__name__}")
+        print(f"  {where} post failed: {type(e).__name__}")
         return "retry"
 
 
-def post(network: str, pool: dict[str, Any], pair: str) -> bool:
+async def post(network: str, pool: dict[str, Any], pair: str) -> bool:
     """Send one alert wherever the environment says. False means try this pool again next pass."""
     discord = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
     tg_token, tg_chat = os.getenv("TELEGRAM_BOT_TOKEN", "").strip(), os.getenv("TELEGRAM_CHAT_ID", "").strip()
     results = []
     if discord:  # code spans and no mentions: a symbol like "@everyone" stays text
         text = message(network, pool, pair, lambda s: f"`{s}`")
-        results.append(send(discord, {"content": text[:2000], "allowed_mentions": {"parse": []}}))
+        body: dict[str, Any] = {"content": text[:2000], "allowed_mentions": {"parse": []}}
+        results.append(await asyncio.to_thread(send, discord, body, "Discord"))
     if tg_token and tg_chat:
         text = message(network, pool, pair, lambda s: f"<code>{html.escape(s)}</code>")
-        results.append(
-            send(
-                f"https://api.telegram.org/bot{tg_token}/sendMessage",
-                {"chat_id": tg_chat, "text": text[:4000], "parse_mode": "HTML", "disable_web_page_preview": True},
-            )
-        )
+        body = {
+            "chat_id": tg_chat,
+            "text": text[:4000],
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        url = f"https://api.telegram.org/bot{tg_token}/sendMessage"
+        results.append(await asyncio.to_thread(send, url, body, "Telegram"))
     if not results:
         print(message(network, pool, pair, lambda s: s) + "\n")
     # A destination that failed gets this pool again next pass, so one that worked may see it twice.
@@ -114,7 +124,7 @@ def save_seen(seen: dict[str, None]) -> None:
     os.replace(tmp, STATE_FILE)
 
 
-async def new_pools(mcp: Client, network: str, seen: dict[str, None]) -> list[dict[str, Any]]:
+async def new_pools(mcp: Tools, network: str, seen: dict[str, None]) -> list[dict[str, Any]]:
     """Pools newer than the last one seen, newest first, following pages until a known pool."""
     pools: list[dict[str, Any]] = []
     cursor = None
@@ -133,67 +143,84 @@ async def new_pools(mcp: Client, network: str, seen: dict[str, None]) -> list[di
         if not seen or any(p["id"] in seen for p in page["results"]) or not page.get("has_next_page"):
             break  # a first pass needs one page; later passes stop at the first pool already seen
         cursor = page.get("next_cursor")
+    else:
+        print(
+            f"More than {PAGE_SIZE * MAX_PAGES} pools were created since the last pass; older ones are "
+            "skipped. Lower RADAR_INTERVAL so passes run more often."
+        )
     return [p for p in pools if p["id"] not in seen]
 
 
-async def scan(mcp: Client, network: str, floor: float, seen: dict[str, None]) -> int:
-    """One pass: new pools filtered and posted, oldest first. Returns how many were posted."""
+async def pair_of(mcp: Tools, network: str, pool: dict[str, Any]) -> str:
+    """The pool's token symbols, or the start of their addresses when details are not ready yet."""
+    try:
+        details = await call(
+            mcp,
+            "getPoolDetails",
+            {
+                "network": network,
+                "pool_address": pool["id"],
+                "rationale": "Pool radar fetching token symbols for a new pool before alerting.",
+            },
+        )
+        tokens = details.get("tokens", [])
+    except DexPaprikaError:
+        tokens = pool.get("tokens", [])
+    return "/".join(clean(t.get("symbol") or str(t.get("id", "?"))[:8], 20) for t in tokens)
+
+
+async def scan(mcp: Tools, network: str, floor: float, seen: dict[str, None], last: int = 0) -> int:
+    """One pass: new pools filtered and posted, oldest first. Returns how many were posted.
+
+    On a first pass the existing pools are only remembered, except the newest `last` of them
+    that pass the floor, which are posted.
+    """
     first_run = not seen
     fresh = await new_pools(mcp, network, seen)
     if first_run:
         seen.update(dict.fromkeys(p["id"] for p in reversed(fresh)))
         save_seen(seen)
         print(f"First pass: remembered {len(fresh)} existing pools. Alerts start with pools created after this.")
-        return 0
+        fresh = [p for p in fresh if (p.get("liquidity_usd") or 0) >= floor][:last]
     posted = 0
     for pool in reversed(fresh):
         if (pool.get("liquidity_usd") or 0) >= floor:
-            try:
-                tokens = (
-                    await call(
-                        mcp,
-                        "getPoolDetails",
-                        {
-                            "network": network,
-                            "pool_address": pool["id"],
-                            "rationale": "Pool radar fetching token symbols for a new pool before alerting.",
-                        },
-                    )
-                ).get("tokens", [])
-            except DexPaprikaError:  # details not ready yet: post with token addresses instead
-                tokens = pool.get("tokens", [])
-            pair = "/".join(clean(t.get("symbol") or str(t.get("id", "?"))[:8], 20) for t in tokens)
-            if not post(network, pool, pair):
+            if not await post(network, pool, await pair_of(mcp, network, pool)):
                 continue  # not marked as seen, so the next pass tries it again
             posted += 1
-        seen[pool["id"]] = None
-        save_seen(seen)
+        if pool["id"] not in seen:
+            seen[pool["id"]] = None
+            save_seen(seen)
     return posted
 
 
 async def main() -> None:
+    parser = argparse.ArgumentParser(description="Post new liquidity pools to Discord, Telegram or the terminal.")
+    parser.add_argument("--once", action="store_true", help="one pass, then exit (for cron)")
+    parser.add_argument("--last", type=int, default=0, metavar="N", help="on a first pass, post the N newest pools")
+    opts = parser.parse_args()
     network = setting("RADAR_NETWORK", "base")
-    floor = setting("RADAR_MIN_LIQUIDITY", 5000.0, float)
-    interval = setting("RADAR_INTERVAL", 300, int)
-    once = "--once" in sys.argv
+    floor = setting("RADAR_MIN_LIQUIDITY", 5000.0, float, minimum=0)
+    interval = setting("RADAR_INTERVAL", 300, int, minimum=10)
     seen = load_seen()
     print(f"Watching {network} for new pools with at least ${floor:,.0f} liquidity.")
     failures = 0
     while True:
         try:
             async with dexpaprika() as mcp:
-                posted = await scan(mcp, network, floor, seen)
+                posted = await scan(mcp, network, floor, seen, opts.last)
             print(f"Pass done, {posted} posted, {len(seen)} pools known.")
             failures = 0
         except Exception as e:  # noqa: BLE001 - a watcher keeps going; --once reports and exits
             cause = root_cause(e)
-            if once or (isinstance(cause, DexPaprikaError) and not cause.retryable):
+            if opts.once or (isinstance(cause, DexPaprikaError) and not cause.retryable):
                 raise  # a wrong network id or similar: retrying will not fix it
             failures += 1
-            print(f"Pass failed ({type(cause).__name__}: {cause}). Trying again next pass.")
-        if once:
+            print(f"Pass failed: {explain(cause) or repr(cause)}. Trying again.")
+        if opts.once:
             return
-        await asyncio.sleep(interval * min(2**failures, 8))  # back off while things keep failing
+        # Back off while things keep failing, but keep looking at least every MAX_BACKOFF seconds.
+        await asyncio.sleep(max(interval, min(interval * 2**failures, MAX_BACKOFF)))
 
 
 if __name__ == "__main__":

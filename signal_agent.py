@@ -20,10 +20,24 @@ import json
 import os
 from typing import Any
 
-from mcp import Client
+from mcp.shared.exceptions import MCPError
 from openai import APIError
 
-from agentkit import LLM, DexPaprikaError, call, clean, dexpaprika, model, root_cause, run, setting, strip_thinking
+from agentkit import (
+    LLM,
+    NETWORK_ERRORS,
+    DexPaprikaError,
+    Tools,
+    call,
+    clean,
+    dexpaprika,
+    explain,
+    model,
+    root_cause,
+    run,
+    setting,
+    strip_thinking,
+)
 
 DEFAULT_POOLS = (
     "ethereum:0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640,"  # USDC/WETH, Uniswap V3
@@ -34,6 +48,9 @@ SIGNALS = {"buy", "sell", "hold"}
 SYSTEM = """You turn technical indicators for one DEX pool into a paper trading signal.
 Reply with JSON only: {"signal": "buy" | "sell" | "hold", "reason": "<one sentence>"}.
 Use only the numbers given. Mixed or weak evidence means hold."""
+
+# Anything one pool's data or one failed call can raise. One bad pool should not stop the rest.
+POOL_ERRORS = (DexPaprikaError, MCPError, *NETWORK_ERRORS, ValueError, KeyError, TypeError, AttributeError, IndexError)
 
 
 def watchlist(spec: str) -> list[tuple[str, str]]:
@@ -47,7 +64,7 @@ def watchlist(spec: str) -> list[tuple[str, str]]:
     return pools
 
 
-async def snapshot(mcp: Client, network: str, pool: str, interval: str) -> dict[str, Any]:
+async def snapshot(mcp: Tools, network: str, pool: str, interval: str) -> dict[str, Any]:
     """The latest indicator values and price for one pool, in one small dict."""
     why = f"Signal agent reading {interval} indicators for a watchlist pool."
     detail = await call(mcp, "getPoolDetails", {"network": network, "pool_address": pool, "rationale": why})
@@ -91,13 +108,25 @@ async def snapshot(mcp: Client, network: str, pool: str, interval: str) -> dict[
 
 
 def rule(s: dict[str, Any]) -> dict[str, str]:
-    """The no-model strategy: oversold and turning up, or overbought and turning down."""
+    """The no-model strategy. Buy needs RSI under 30 and a positive MACD histogram (oversold and
+    turning up); sell needs RSI over 70 and a negative one (overbought and turning down). An
+    extreme RSI alone is a hold: price can stay overbought for a long time while momentum rises."""
     rsi, hist = s["rsi"]["value"], s["macd"]["histogram"]
-    if rsi < 30 and hist > 0:
-        return {"signal": "buy", "reason": f"RSI {rsi:.0f} is oversold and the MACD histogram is positive."}
-    if rsi > 70 and hist < 0:
-        return {"signal": "sell", "reason": f"RSI {rsi:.0f} is overbought and the MACD histogram is negative."}
-    return {"signal": "hold", "reason": f"RSI {rsi:.0f} with MACD histogram {hist:+.4g} gives no clear signal."}
+    if rsi < 30:
+        if hist > 0:
+            return {"signal": "buy", "reason": f"RSI {rsi:.0f} is oversold and the MACD histogram turned positive."}
+        return {
+            "signal": "hold",
+            "reason": f"RSI {rsi:.0f} is oversold, but the MACD histogram ({hist:+.4g}) has not turned up.",
+        }
+    if rsi > 70:
+        if hist < 0:
+            return {"signal": "sell", "reason": f"RSI {rsi:.0f} is overbought and the MACD histogram turned negative."}
+        return {
+            "signal": "hold",
+            "reason": f"RSI {rsi:.0f} is overbought, but the MACD histogram ({hist:+.4g}) is still rising.",
+        }
+    return {"signal": "hold", "reason": f"RSI {rsi:.0f} is between 30 and 70: no extreme to act on."}
 
 
 def parse_signal(text: str) -> dict[str, str] | None:
@@ -125,8 +154,9 @@ async def decide(s: dict[str, Any], llm: LLM | None) -> dict[str, str]:
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": json.dumps(facts)},
             ],
+            temperature=0,  # the same numbers should give the same signal
         )
-        answer = parse_signal(reply.choices[0].message.content or "")
+        answer = parse_signal(reply.choices[0].message.content or "") if reply.choices else None
         problem = "the model's answer was not one of buy, sell or hold"
     except APIError as e:
         answer, problem = None, f"the model API failed ({type(e).__name__})"
@@ -144,11 +174,11 @@ async def main() -> None:
         for network, pool in pools:
             try:
                 s = await snapshot(mcp, network, pool, interval)
-            except (DexPaprikaError, ValueError, KeyError) as e:  # one bad pool should not stop the rest
-                print(f"{network}:{clean(pool, 16)} skipped: {root_cause(e)}")
+            except POOL_ERRORS as e:
+                print(f"{network}:{clean(pool, 16)} skipped: {explain(e) or repr(root_cause(e))}")
                 continue
             d = await decide(s, llm)
-            print(f"{s['pair']} on {network}: {d['signal'].upper()}  {d['reason']}")
+            print(f"{s['pair']} on {clean(network)}: {d['signal'].upper()}  {d['reason']}")
             print(
                 f"  price {s['price']}  rsi {s['rsi']['value']}  macd hist {s['macd']['histogram']}  "
                 f"bbands {s['bbands']['lower']} / {s['bbands']['upper']}"

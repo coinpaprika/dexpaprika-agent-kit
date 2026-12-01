@@ -1,8 +1,9 @@
 name: ci
 
 # Two kinds of check. `test` runs offline on every push and pull request: no network, no keys.
-# `live` runs every agent's DexPaprika calls against the real server, daily and on main, so the
-# code here is known to work today and not only on the day it was written.
+# `live` runs every agent's DexPaprika calls against the real server on main (and daily in the
+# original repo), so the code here is known to work today and not only on the day it was written.
+# It never runs on pull requests, so a server blip cannot turn someone's PR red.
 on:
   push:
     branches: [main]
@@ -21,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.13"]
+        python: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,12 +34,15 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: pip install --require-hashes -r requirements-dev.txt
       - run: ruff check . && ruff format --check .
+      - run: mypy .
       - run: pytest -q
 
   live:
     # The daily run only in the original repo: copies made from the template should not all hit
     # the server at the same minute. Run it in yours from the Actions tab whenever you like.
-    if: github.event_name != 'schedule' || github.repository == 'coinpaprika/dexpaprika-agent-kit'
+    if: >-
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'schedule' && github.repository == 'coinpaprika/dexpaprika-agent-kit')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -56,6 +60,8 @@ jobs:
   market-chat:
     # A real model, only where one is configured and never on pull requests, so a branch can
     # not read the key. Set LLM_BASE_URL and LLM_MODEL as repository variables, LLM_API_KEY as a secret.
+    # Anyone who can push to main can still read the key: protect main, or move the secret into a
+    # GitHub environment with required reviewers and add `environment: <its name>` to this job.
     if: github.event_name != 'pull_request' && vars.LLM_MODEL != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
