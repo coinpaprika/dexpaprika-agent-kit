@@ -914,7 +914,20 @@ def test_the_waiting_count_leaves_out_pools_under_the_floor(
 
 @pytest.mark.parametrize(
     ("args", "want"),
-    [({"limit": 5}, 100), ({}, 100), ({"limit": "x"}, 100), ({"limit": 300}, 300), ({"start": "-2h", "limit": 2}, 2)],
+    [
+        ({"limit": 5}, 100),
+        ({}, 100),
+        ({"limit": "x"}, 100),
+        ({"limit": 1e999}, 100),
+        ({"limit": 300}, 300),
+        ({"limit": 10**12}, 1000),
+        ({"limit": None}, 100),
+        ({"limit": [5]}, 100),
+        ({"start": None, "limit": 2}, 100),
+        ({"start": "-2h", "limit": 2}, 1000),
+        ({"start": "-7d"}, 1000),
+        ({"cursor": "c", "limit": 2}, 100),
+    ],
 )
 def test_a_short_indicator_request_is_widened(args: dict[str, Any], want: int) -> None:
     agentkit.settle("getPoolIndicator", args)
@@ -934,6 +947,14 @@ def test_the_model_sees_the_newest_indicator_values() -> None:
     assert "newest 24 of 100" in shown["note"]
     assert agentkit.newest("getTokenPools", series) is series
     assert agentkit.newest("getPoolIndicator", {"data": [1, 2]}) == {"data": [1, 2]}
+    assert agentkit.newest("getTokenIndicator", series)["data"] == shown["data"]
+    assert agentkit.newest("getPoolIndicator", {**series, "parameters": {"period": 14}})["parameters"] == {"period": 14}
+
+
+def test_a_partial_page_is_not_called_the_newest() -> None:
+    page = {"data": [{"value": v} for v in range(100)], "has_next_page": True}
+    note = agentkit.newest("getPoolIndicator", page)["note"]
+    assert "newest" not in note and "later values are on further pages" in note
 
 
 def test_the_chat_widens_the_window_and_trims_the_answer() -> None:
@@ -941,3 +962,32 @@ def test_the_chat_widens_the_window_and_trims_the_answer() -> None:
     text = run(agentkit.run_tool(mcp, "getPoolIndicator", '{"limit": 5}', {"getPoolIndicator"}))
     assert mcp.calls[-1][1]["limit"] == 100
     assert '"value":99' in text and '"value":75}' not in text
+
+
+def test_the_signal_reads_the_newest_indicator_row_and_candle() -> None:
+    mcp = FakeMCP(
+        {
+            "getPoolDetails": {"tokens": []},
+            "getPoolIndicator": {
+                "data": [
+                    {"value": 10.0, "histogram": -1.0, "lower": 1.0, "upper": 2.0},
+                    {"value": 20.0, "histogram": -2.0, "lower": 1.0, "upper": 2.0},
+                    {"value": 55.0, "histogram": 0.5, "lower": 3.0, "upper": 4.0},
+                ]
+            },
+            "getPoolOHLCV": [{"close": 1.0}, {"close": 2.0}, {"close": 3.5}],
+        }
+    )
+    snap = run(signal_agent.snapshot(mcp, "base", "0xp", "1h"))
+    assert snap["rsi"]["value"] == 55.0 and snap["macd"]["histogram"] == 0.5 and snap["price"] == 3.5
+
+
+def test_a_long_model_reason_is_capped() -> None:
+    got = signal_agent.parse_signal('{"signal": "hold", "reason": "' + "x" * 1000 + '"}')
+    assert got is not None and 250 < len(got["reason"]) <= 300
+
+
+def test_an_empty_last_says_why(state: str, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    posting(monkeypatch)
+    run(pool_radar.scan(Paged([mixed(["b", "a"], {"a", "b"})]), "base", 5000, {}, last=2))
+    assert "Try RADAR_MIN_LIQUIDITY=0" in capsys.readouterr().out

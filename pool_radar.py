@@ -206,6 +206,8 @@ async def scan(mcp: Tools, network: str, floor: float, seen: dict[str, None], la
         fresh = now
         if fresh:
             print(f"Posting the newest {len(fresh)} now, as asked with --last.")
+        elif last:
+            print(f"None of them has ${floor:,.0f} of liquidity, so --last posts nothing. Try RADAR_MIN_LIQUIDITY=0.")
     posted = 0
     for n, pool in enumerate(reversed(fresh)):
         if num(pool.get("liquidity_usd")) >= floor:

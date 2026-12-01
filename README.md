@@ -48,7 +48,8 @@ positive, sell when RSI is over 70 and the histogram is negative, otherwise hold
 have to hold at once, so most runs print HOLD; a BUY or SELL line looks the same with its own reason.
 An extreme RSI on its own is a hold, and the reason says which condition is missing.
 
-With a model configured, the model decides from the same numbers. The same run with Claude Sonnet 5.5:
+With a model configured, the model decides from the same numbers and may disagree with the rule,
+as it does on the first pool here. The same run with Claude Sonnet 5.5:
 
 ```
 USDC/WETH on ethereum: BUY  MACD is above its signal line with a positive histogram, RSI is 63 (bullish, not overbought), and price is above the middle Bollinger band with room below the upper band.
@@ -56,8 +57,9 @@ SOL/USDC on solana: HOLD  RSI 59.8 is neutral-bullish, MACD histogram is only sl
 ```
 
 `pool_radar.py` first remembers the pools that already exist, then alerts on every pool created
-after that. Add `--last 2` to also post the two newest existing pools straight away, which is the
-quickest way to see a webhook work. A real alert from a run on Base, 1 Dec 2026:
+after that. Add `--last 2` to also post the two newest existing pools above the liquidity floor
+straight away, which is the quickest way to see a webhook work (with `RADAR_MIN_LIQUIDITY=0` if the
+newest pools are still empty). A real alert from a run on Base, 1 Dec 2026:
 
 ```
 New pool on base: WETH/KOIN on Uniswap V2
@@ -83,15 +85,16 @@ $ python market_chat.py "What is the RSI on the main SOL/USDC pool on Solana rig
   > getNetworkPools {"network": "solana", "limit": 20}
   > getPoolIndicator {"network": "solana", "pool_address": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE", "indicator": "rsi", "interval": "1h", "limit": 5}
 
-The latest 1h RSI (period 14) on the main SOL/USDC pool is **about 59.8**. That value is for the 14:00 UTC candle on 2026-12-01, which is the most recent completed candle.
+The latest 1h RSI (14-period) on the main SOL/USDC pool is **about 59.76**, from the 2026-12-01 14:00 UTC candle. That is neutral to mildly bullish. It is below the 70 overbought line and well above the 30 oversold line.
 
-- **Pool:** Orca SOL/USDC, `Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE` on Solana. It had the highest 24h volume of the SOL/USDC pools I found, about $93.6M. The Raydium CLMM pool (`3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv`) had about $18.3M.
-- **Reading:** 59.8 is neutral to mildly bullish, below the 70 overbought mark. The previous candle (13:00 UTC) was 57.0, and RSI peaked at 69.0 at 03:00 UTC.
-- **Price:** SOL is around $73.3 on that pool.
+The pool is the Orca SOL/USDC pool on Solana, `Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE`. I picked it because it had the highest 24h volume of the SOL/USDC pools, about $94.3M.
+
+The previous candle (13:00 UTC) was 57.04, and RSI peaked near 69.0 at 03:00 UTC today.
 ```
 
 The model asked for 5 RSI values; the kit widens indicator requests to 100, because RSI, EMA and
-MACD only settle over a long window, and passes the model the newest 24. If the model API
+MACD only settle over a long window, and passes the model the newest 24. A request for a time range
+(`start`) is computed from that range, so a short one gives less settled values. If the model API
 or the network fails, that question ends with one line saying why and the chat goes on. A long
 chat keeps its last ten questions, so it stays inside the model's context.
 

@@ -301,17 +301,22 @@ async def openai_tools(mcp: Client, only: list[str]) -> list[dict[str, Any]]:
 # 1 Dec 2026 a 2-value window gave a MACD histogram of the wrong sign. So the chat always asks for
 # at least SETTLE values and shows the model the newest SHOW of them.
 SERIES_TOOLS = ("getPoolIndicator", "getTokenIndicator")
-SETTLE, SHOW = 100, 24
+SETTLE, SHOW, MOST = 100, 24, 1000  # MOST is the server's own maximum
 
 
 def settle(name: str, args: dict[str, Any]) -> None:
-    """Widen a short indicator request, unless the model asked for a time range or a page."""
-    if name in SERIES_TOOLS and "start" not in args and "cursor" not in args:
-        try:
-            asked = int(args.get("limit") or 0)
-        except (TypeError, ValueError):
-            asked = 0
-        args["limit"] = max(asked, SETTLE)
+    """Widen a short indicator request to SETTLE values, capped at MOST. A request for a time range
+    gets MOST, so the whole range comes back and its last values really are the newest."""
+    if name not in SERIES_TOOLS:
+        return
+    if args.get("start") is not None:
+        args["limit"] = MOST
+        return
+    try:
+        asked = int(args.get("limit") or 0)
+    except (TypeError, ValueError, OverflowError):  # OverflowError: a limit of 1e999
+        asked = 0
+    args["limit"] = min(max(asked, SETTLE), MOST)
 
 
 def newest(name: str, data: Any) -> Any:
@@ -319,7 +324,11 @@ def newest(name: str, data: Any) -> Any:
     series = data.get("data") if isinstance(data, dict) else None
     if name not in SERIES_TOOLS or not isinstance(series, list) or len(series) <= SHOW:
         return data
-    return {**data, "data": series[-SHOW:], "note": f"the newest {SHOW} of {len(series)} values, oldest first"}
+    if data.get("has_next_page"):  # a page of a longer range: its last values are not the newest
+        note = f"the last {SHOW} of a {len(series)}-value page, oldest first; later values are on further pages"
+    else:
+        note = f"the newest {SHOW} of {len(series)} values, oldest first"
+    return {**data, "data": series[-SHOW:], "note": note}
 
 
 async def run_tool(mcp: Tools, name: str, arguments: str | None, allowed: set[str]) -> str:
