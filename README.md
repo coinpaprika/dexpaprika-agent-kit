@@ -1,11 +1,14 @@
 # DexPaprika agent kit
 
-[![daily](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/daily.yml/badge.svg)](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/daily.yml)
+[![ci](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/ci.yml)
 
-Three small Python agents for on-chain DEX data, built on the hosted
-[DexPaprika MCP server](https://docs.dexpaprika.com/ai-integration/hosted-mcp-server).
-Nothing to install on the server side, no DexPaprika key, and any chat model with tool
-calling: Nebius Token Factory, OpenRouter, OpenAI or a local Ollama.
+Three small Python agents for on-chain DEX data that run without you: a chat agent you can put
+in your own app, a bot that posts new liquidity pools, and a job that turns indicators into paper
+signals. They use the hosted [DexPaprika MCP server](https://docs.dexpaprika.com/ai-integration/hosted-mcp-server),
+so there is no server to run, and any chat model with tool calling, including a local one.
+
+Already ask DexPaprika questions from Claude or Cursor? That is you at the keyboard. This kit is
+the code for when nobody is: cron jobs, bots, your own product.
 
 | Agent | What it does | Needs a model |
 |---|---|---|
@@ -13,91 +16,136 @@ calling: Nebius Token Factory, OpenRouter, OpenAI or a local Ollama.
 | [`pool_radar.py`](pool_radar.py) | Posts new liquidity pools on a network to Discord, Telegram or your terminal | no |
 | [`signal_agent.py`](signal_agent.py) | Reads RSI, MACD and Bollinger Bands for a watchlist and returns buy, sell or hold on paper | optional |
 
-Each one is a single file of under 120 lines. The shared plumbing is in
-[`agentkit.py`](agentkit.py).
-
-`pool_radar.py` sees a pool about an hour after it is created: the hosted MCP server searches
-like a free key, and free search leaves out the last hour. To post pools as soon as they are
-indexed, call `https://api-pro.dexpaprika.com/networks/{network}/pools/search` with a Dev, Pro
-or Enterprise key ([plans](https://dexpaprika.com/api/pricing)).
+Each agent is one short file. The shared plumbing (the MCP session, the tool loop, retries and
+error handling) is in [`agentkit.py`](agentkit.py).
 
 ## Run it
+
+Python 3.10 or newer.
 
 ```bash
 git clone https://github.com/coinpaprika/dexpaprika-agent-kit
 cd dexpaprika-agent-kit
-python -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
-python signal_agent.py                 # works right away, no keys
-RADAR_NETWORK=solana RADAR_MIN_LIQUIDITY=1000 python pool_radar.py
+python signal_agent.py      # no keys, no model
+python pool_radar.py        # no keys; alerts print in the terminal
 ```
 
-`signal_agent.py` prints something like this:
+`signal_agent.py` prints one line per pool, then the numbers behind it (a run on 1 Dec 2026):
 
 ```
-USDC/WETH on ethereum: HOLD  RSI 75 with MACD histogram +5.624 gives no clear signal.
-  close 2435.782789  rsi 75.117398  macd hist 5.623632  bbands 2336.905021 / 2462.623493
+USDC/WETH on ethereum: HOLD  RSI 85 with MACD histogram +3.805 gives no clear signal.
+  price 1713.630609  rsi 84.834047  macd hist 3.80464  bbands 1612.166369 / 1734.108223
+SOL/USDC on solana: HOLD  RSI 76 with MACD histogram +0.04031 gives no clear signal.
+  price 73.883097  rsi 76.120942  macd hist 0.040309  bbands 70.037882 / 74.826783
+```
+
+`pool_radar.py` first remembers the pools that already exist and posts nothing, then alerts on
+every pool created after that. A real alert from a run on Base, 1 Dec 2026:
+
+```
+New pool on base: WETH/KOIN on Uniswap V2
+Liquidity $19,556 · 24h volume $2,828 · 9 txns · created 2026-12-01T12:17:12Z
+https://dexpaprika.com/base/pool/0x3d923db7ecc21d2520b896917134dc1569b0e43f
+New pools are unvetted and many are scams. Not a recommendation.
 ```
 
 For `market_chat.py`, and for model-written signals, add a model:
 
 ```bash
-cp .env.example .env    # then fill in one block: Nebius, OpenRouter, OpenAI or Ollama
+cp .env.example .env    # then uncomment one block: Nebius, OpenRouter, OpenAI or Ollama
 python market_chat.py "What are the top 3 WETH pools on Ethereum by 24h volume?"
 python market_chat.py   # or chat interactively
 ```
 
-Python 3.10 or newer.
+It prints each tool call as the model makes it, so you can see how it gets to the answer.
 
 ## How it works
 
 The agents talk to `https://mcp.dexpaprika.com/streamable-http` with the official
-[MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). `agentkit.chat()` hands
-the server's tool list to the model, runs whatever tools it asks for, feeds the results back
-and returns the model's answer. That loop is the whole agent; the files differ in which tools
-they expose and what they do with the answer.
+[MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk). `agentkit.chat()` hands the
+model the tools listed in `TOOLS`, runs the ones it asks for, feeds the results back and returns
+the model's answer. That loop is the whole agent; the files differ in which tools they expose and
+what they do with the answer.
 
 `pool_radar.py` and `signal_agent.py` also call tools directly through `agentkit.call()`, which
-is the simplest way to use DexPaprika from a script when you do not need a model at all.
+is the simplest way to use DexPaprika from a script when you do not need a model at all. It
+retries network failures, and a tool error arrives as a `DexPaprikaError` with DexPaprika's own
+code (for example `DP401_API_KEY_REQUIRED`), whether it is worth retrying, and the tool to use
+instead when there is one.
 
 ## Make it yours
 
 Click **Use this template** on GitHub, or fork. Things people usually change first:
 
-- `TOOLS` in `market_chat.py` decides which DexPaprika tools the model sees. There are more on
+- `TOOLS` in `market_chat.py` decides which DexPaprika tools the model may use. There are more on
   the server, for example `getNetworkPoolsFilter` for volume and liquidity filters or
   `getPoolTransactions` for individual swaps.
 - `rule()` in `signal_agent.py` is the no-model strategy. `SYSTEM` is the one the model follows.
 - `post()` in `pool_radar.py` is where alerts go. Slack, email or a database are a few lines each.
+- The badge at the top points at this repo. Change `coinpaprika/dexpaprika-agent-kit` to yours.
+
+## Running pool_radar from cron or CI
+
+`python pool_radar.py --once` does one pass and exits. It keeps the pools it has seen in
+`RADAR_STATE_FILE` (default `.pool_radar_seen.json`), so that file has to survive between runs.
+On a runner that starts clean every time, cache or commit it, or every run is a first pass and
+posts nothing. Each pass reads up to 500 new pools, enough for Solana every five minutes.
+
+New pools reach the radar about an hour after they are created: the hosted MCP server lists pools
+the way a free key does. To alert as soon as a pool is indexed, call
+`https://api-pro.dexpaprika.com/networks/{network}/pools/search` with a Dev, Pro or Enterprise
+key ([plans](https://dexpaprika.com/api/pricing)).
+
+## Untrusted data
+
+Token names and symbols are chosen by whoever creates the token, so the kit treats everything a
+tool returns as data from a stranger:
+
+- The model can only run the read-only tools in `TOOLS`. A request for any other tool, from a
+  confused model or from instructions hidden in a token name, is refused and never sent.
+- Alerts quote symbols as code and turn mentions off, so a token called `@everyone` pings nobody.
+  Every alert says that new pools are unvetted.
+- `signal_agent.py` gives the model numbers only, never symbols, and accepts nothing but buy,
+  sell or hold back. Anything else falls back to the plain rule.
+
+The signals are an example of wiring indicators into an agent. They are not trading advice, and
+nothing here places orders.
 
 ## Limits and keys
 
-The hosted server answers without a key. Some tools (token-level OHLCV, token indicators,
-pool swaps) need a Dev, Pro or Enterprise plan: set `DEXPAPRIKA_API_KEY` in `.env` and the kit
-sends it as the `Authorization` header, the key on its own. Without it those tools return a
-message that names a fallback tool, and `market_chat.py` tells the model to use it.
+The hosted server answers without a key. Some tools (token-level OHLCV, token indicators, pool
+swaps) need a Dev, Pro or Enterprise plan: set `DEXPAPRIKA_API_KEY` in `.env` and the kit sends it
+as the `Authorization` header, the key on its own. Without it those tools return an error that
+names a fallback tool, and `market_chat.py` tells the model to use it.
 
 Calling the REST API from your own code as well? It also works without a key, and a free key
-from [console.dexpaprika.com](https://console.dexpaprika.com) raises its limits. Current plans and quotas are on the [pricing page](https://dexpaprika.com/api/pricing), and
-everything else is in the [docs](https://docs.dexpaprika.com).
+from [console.dexpaprika.com](https://console.dexpaprika.com) raises its limits. Current plans and
+quotas are on the [pricing page](https://dexpaprika.com/api/pricing), and everything else is in
+the [docs](https://docs.dexpaprika.com).
 
-On Ollama, start the server with `OLLAMA_CONTEXT_LENGTH=16384` or more. The tool descriptions
-do not fit in the default 4k context, and a model that cannot see them picks the wrong tools.
+On Ollama, start the server with `OLLAMA_CONTEXT_LENGTH=16384` or more and pick a model with tool
+calling. The tool descriptions do not fit in the default 4k context, and a model that cannot see
+them picks the wrong tools.
 
-## Daily check
+## Checks
 
-[`smoke.py`](smoke.py) runs every agent's DexPaprika calls against the live server without a
-model, and the [daily workflow](.github/workflows/daily.yml) runs it every morning. If the
-badge at the top is green, the code here works today.
+```bash
+pip install -r requirements-dev.txt
+pytest          # offline: the tool loop, alerts, signals and error handling, no network or keys
+python smoke.py # live: every agent's DexPaprika calls against the real server, no keys
+```
+
+CI runs the offline tests on every push and pull request, and the live check on `main`. In this
+repo the live check also runs every morning, so a change on the server side shows up here before
+it shows up in your copy.
 
 ## Also
 
-- [dexpaprika-mcp](https://github.com/coinpaprika/dexpaprika-mcp): the MCP server, to run
-  locally with `npx dexpaprika-mcp@latest` or add to Claude, Cursor and other MCP clients
+- [dexpaprika-mcp](https://github.com/coinpaprika/dexpaprika-mcp): the MCP server, to run locally
+  with `npx dexpaprika-mcp@latest` or add to Claude, Cursor and other MCP clients
 - [DexPaprika docs](https://docs.dexpaprika.com): the REST API behind it
-
-The signals are an example of wiring indicators into an agent. They are not trading advice,
-and nothing here places orders.
 
 MIT licensed.

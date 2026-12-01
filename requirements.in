@@ -1,0 +1,6 @@
+# What the kit needs. requirements.txt is compiled from this with exact versions and hashes:
+#   uv pip compile requirements.in --universal --python-version 3.10 --generate-hashes -o requirements.txt
+mcp>=2.3,<3
+httpx2>=2.10,<3
+openai>=1.40,<4
+python-dotenv>=1.0,<2

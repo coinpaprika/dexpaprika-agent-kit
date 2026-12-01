@@ -1,0 +1,76 @@
+name: ci
+
+# Two kinds of check. `test` runs offline on every push and pull request: no network, no keys.
+# `live` runs every agent's DexPaprika calls against the real server, daily and on main, so the
+# code here is known to work today and not only on the day it was written.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - run: ruff check . && ruff format --check .
+      - run: pytest -q
+
+  live:
+    # The daily run only in the original repo: copies made from the template should not all hit
+    # the server at the same minute. Run it in yours from the Actions tab whenever you like.
+    if: github.event_name != 'schedule' || github.repository == 'coinpaprika/dexpaprika-agent-kit'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - run: python smoke.py
+
+  market-chat:
+    # A real model, only where one is configured and never on pull requests, so a branch can
+    # not read the key. Set LLM_BASE_URL and LLM_MODEL as repository variables, LLM_API_KEY as a secret.
+    if: github.event_name != 'pull_request' && vars.LLM_MODEL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LLM_BASE_URL: ${{ vars.LLM_BASE_URL }}
+      LLM_MODEL: ${{ vars.LLM_MODEL }}
+      LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: pip install --require-hashes -r requirements.txt
+      - run: python market_chat.py "What are the top 3 pools on Base by 24h volume? Give their addresses."
