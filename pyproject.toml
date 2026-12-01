@@ -1,0 +1,17 @@
+[project]
+name = "dexpaprika-agent-kit"
+version = "0.2.0"
+description = "Small Python agents on the hosted DexPaprika MCP server"
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "BLE"]

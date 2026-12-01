@@ -1,4 +1,10 @@
 .env
+.env.*
+!.env.example
 .venv/
 __pycache__/
-.pool_radar_seen.json
+.pytest_cache/
+.ruff_cache/
+.pool_radar_seen.json*
+.DS_Store
+uv.lock

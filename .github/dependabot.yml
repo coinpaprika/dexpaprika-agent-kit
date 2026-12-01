@@ -1,0 +1,8 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+# Python dependencies are locked with hashes by uv (see the top of requirements.in), a format
+# Dependabot's pip updater does not rewrite reliably. Refresh them with the commands there.
