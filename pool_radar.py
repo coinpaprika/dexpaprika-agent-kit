@@ -198,18 +198,22 @@ async def scan(mcp: Tools, network: str, floor: float, seen: dict[str, None], la
     first_run = not seen
     fresh = await new_pools(mcp, network, seen)
     if first_run:
-        seen.update(dict.fromkeys(p["id"] for p in reversed(fresh)))
+        now = [p for p in fresh if num(p.get("liquidity_usd")) >= floor][:last]
+        skip = {p["id"] for p in now}  # these are marked seen once posted, so a failed post is retried
+        seen.update(dict.fromkeys(p["id"] for p in reversed(fresh) if p["id"] not in skip))
         save_seen(seen)
         print(f"First pass: remembered {len(fresh)} existing pools. Alerts start with pools created after this.")
-        fresh = [p for p in fresh if num(p.get("liquidity_usd")) >= floor][:last]
+        fresh = now
         if fresh:
             print(f"Posting the newest {len(fresh)} now, as asked with --last.")
     posted = 0
-    for pool in reversed(fresh):
+    for n, pool in enumerate(reversed(fresh)):
         if num(pool.get("liquidity_usd")) >= floor:
             if not await post(network, pool, await pair_of(mcp, network, pool)):
                 # Rate-limited or down: stop here. This pool and the newer ones stay unseen, so the
                 # next pass tries them again, instead of hitting the limit once per pool now.
+                waiting = sum(num(p.get("liquidity_usd")) >= floor for p in list(reversed(fresh))[n:])
+                print(f"  {waiting} alerts waiting for the next pass.")
                 break
             posted += 1
         if pool["id"] not in seen:

@@ -314,9 +314,17 @@ async def run_tool(mcp: Tools, name: str, arguments: str | None, allowed: set[st
         return f"error: {e}" + (f" Fallback tool: {e.fallback_tool}." if e.fallback_tool else "")
 
 
+NUDGE = (
+    "That reply wrote a tool call as text, which runs nothing. "
+    "Call the tool through tool calling, or answer in plain text."
+)
+_CLOSING_TAG = re.compile(r"<\s*/\s*tool_result", re.IGNORECASE)
+
+
 def as_data(text: str) -> str:
-    """A tool result marked as data for the model. A closing tag inside it cannot end the block early."""
-    return "<tool_result>\n" + text.replace("</tool_result", "<\\/tool_result") + "\n</tool_result>"
+    """A tool result marked as data for the model. A closing tag inside it, in any case or spacing,
+    cannot end the block early."""
+    return "<tool_result>\n" + _CLOSING_TAG.sub("<\\/tool-result", text) + "\n</tool_result>"
 
 
 DROPPED = "[earlier result dropped to fit the context. Call the tool again if you still need it.]"
@@ -385,8 +393,7 @@ async def chat(
                     messages.append(
                         {
                             "role": "user",
-                            "content": "That reply wrote a tool call as text, which runs nothing. "
-                            "Call the tool through tool calling, or answer in plain text.",
+                            "content": NUDGE,
                         }
                     )
                     continue
@@ -415,7 +422,9 @@ def forget_tool_results(messages: list[dict[str, Any]], keep_turns: int = 10) ->
         if m.get("role") == "tool":
             m["content"] = "[used in an earlier answer]"
     first = 1 if messages and messages[0].get("role") == "system" else 0
-    questions = [i for i, m in enumerate(messages) if i >= first and m.get("role") == "user"]
+    questions = [
+        i for i, m in enumerate(messages) if i >= first and m.get("role") == "user" and m.get("content") != NUDGE
+    ]
     if len(questions) > keep_turns:  # cut at a question, so no tool reply loses its call
         del messages[first : questions[-keep_turns]]
 

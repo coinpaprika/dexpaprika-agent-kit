@@ -85,7 +85,7 @@ jobs:
     # Anyone who can push to main can still read the key: protect main, or move the secret into a
     # GitHub environment with required reviewers and add `environment: <its name>` to this job.
     if: github.event_name != 'pull_request' && vars.LLM_MODEL != ''
-    concurrency:  # one run at a time, so a burst of pushes does not spend model credits in parallel
+    concurrency:  # only the latest push runs, so a burst of pushes does not spend model credits in parallel
       group: market-chat-${{ github.ref }}
       cancel-in-progress: true
     runs-on: ubuntu-latest
