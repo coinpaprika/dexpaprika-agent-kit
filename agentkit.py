@@ -297,6 +297,31 @@ async def openai_tools(mcp: Client, only: list[str]) -> list[dict[str, Any]]:
     return out
 
 
+# Indicator series come oldest first, and RSI, EMA and MACD only settle over a long window: on
+# 1 Dec 2026 a 2-value window gave a MACD histogram of the wrong sign. So the chat always asks for
+# at least SETTLE values and shows the model the newest SHOW of them.
+SERIES_TOOLS = ("getPoolIndicator", "getTokenIndicator")
+SETTLE, SHOW = 100, 24
+
+
+def settle(name: str, args: dict[str, Any]) -> None:
+    """Widen a short indicator request, unless the model asked for a time range or a page."""
+    if name in SERIES_TOOLS and "start" not in args and "cursor" not in args:
+        try:
+            asked = int(args.get("limit") or 0)
+        except (TypeError, ValueError):
+            asked = 0
+        args["limit"] = max(asked, SETTLE)
+
+
+def newest(name: str, data: Any) -> Any:
+    """Keep only the newest SHOW values of an indicator series, which is what an answer needs."""
+    series = data.get("data") if isinstance(data, dict) else None
+    if name not in SERIES_TOOLS or not isinstance(series, list) or len(series) <= SHOW:
+        return data
+    return {**data, "data": series[-SHOW:], "note": f"the newest {SHOW} of {len(series)} values, oldest first"}
+
+
 async def run_tool(mcp: Tools, name: str, arguments: str | None, allowed: set[str]) -> str:
     """Run one tool call from the model and return what the model should read next."""
     if name not in allowed:  # the model can only use what it was offered, whatever it read
@@ -309,7 +334,8 @@ async def run_tool(mcp: Tools, name: str, arguments: str | None, allowed: set[st
         return "error: the arguments must be a JSON object."
     args.setdefault("rationale", f"Agent kit chat: the model called {name} to answer a user question.")
     try:
-        return fit(await call(mcp, name, args))
+        settle(name, args)
+        return fit(newest(name, await call(mcp, name, args)))
     except DexPaprikaError as e:  # the model's to fix: wrong id, missing key, bad argument
         return f"error: {e}" + (f" Fallback tool: {e.fallback_tool}." if e.fallback_tool else "")
 

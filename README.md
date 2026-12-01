@@ -37,16 +37,23 @@ python pool_radar.py        # no keys; alerts print in the terminal
 `signal_agent.py` prints one line per pool, then the numbers behind it (a run on 1 Dec 2026):
 
 ```
-USDC/WETH on ethereum: HOLD  RSI 69.6 is between 30 and 70: no extreme to act on.
-  price 1697.062812  rsi 69.617803  macd hist 0.979856  bbands 1620.285592 / 1740.000867
-SOL/USDC on solana: HOLD  RSI 61.5 is between 30 and 70: no extreme to act on.
-  price 73.123803  rsi 61.541569  macd hist -0.050003  bbands 70.417493 / 74.968702
+USDC/WETH on ethereum: HOLD  RSI 63.0 is between 30 and 70: no extreme to act on.
+  price 1699.145544  rsi 62.968774  macd hist 1.602235  bbands 1628.032112 / 1740.239007
+SOL/USDC on solana: HOLD  RSI 59.8 is between 30 and 70: no extreme to act on.
+  price 73.363609  rsi 59.758131  macd hist 0.012905  bbands 70.79002 / 74.906753
 ```
 
 Without a model it applies a plain rule: buy when RSI is under 30 and the MACD histogram is
 positive, sell when RSI is over 70 and the histogram is negative, otherwise hold. Both conditions
 have to hold at once, so most runs print HOLD; a BUY or SELL line looks the same with its own reason.
 An extreme RSI on its own is a hold, and the reason says which condition is missing.
+
+With a model configured, the model decides from the same numbers. The same run with Claude Sonnet 5.5:
+
+```
+USDC/WETH on ethereum: BUY  MACD is above its signal line with a positive histogram, RSI is 63 (bullish, not overbought), and price is above the middle Bollinger band with room below the upper band.
+SOL/USDC on solana: HOLD  RSI 59.8 is neutral-bullish, MACD histogram is only slightly positive, and price sits just above the Bollinger middle band, so evidence is weak and mixed.
+```
 
 `pool_radar.py` first remembers the pools that already exist, then alerts on every pool created
 after that. Add `--last 2` to also post the two newest existing pools straight away, which is the
@@ -62,13 +69,29 @@ New pools are unvetted and many are scams. Not a recommendation.
 For `market_chat.py`, and for model-written signals, add a model:
 
 ```bash
-cp .env.example .env    # then uncomment one block: Nebius, OpenRouter, OpenAI or Ollama
+cp .env.example .env    # then uncomment one block: Anthropic, Nebius, OpenRouter, OpenAI or Ollama
 python market_chat.py "What are the top 3 WETH pools on Ethereum by 24h volume?"
 python market_chat.py   # or chat interactively
 ```
 
-It prints each tool call to stderr as the model makes it, one line each in the form
-`  > toolName {"argument": "value"}`, so you can see how it gets to the answer. If the model API
+It prints each tool call to stderr as the model makes it, so you can see how it gets to the
+answer. A real run with Claude Sonnet 5.5, 1 Dec 2026:
+
+```
+$ python market_chat.py "What is the RSI on the main SOL/USDC pool on Solana right now, on 1h candles?"
+  > search {"query": "SOL USDC solana", "limit": 10}
+  > getNetworkPools {"network": "solana", "limit": 20}
+  > getPoolIndicator {"network": "solana", "pool_address": "Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE", "indicator": "rsi", "interval": "1h", "limit": 5}
+
+The latest 1h RSI (period 14) on the main SOL/USDC pool is **about 59.8**. That value is for the 14:00 UTC candle on 2026-12-01, which is the most recent completed candle.
+
+- **Pool:** Orca SOL/USDC, `Czfq3xZZDmsdGdUyrNLtRhGc47cXcZtLG4crryfu44zE` on Solana. It had the highest 24h volume of the SOL/USDC pools I found, about $93.6M. The Raydium CLMM pool (`3ucNos4NbumPLZNWztqGHNFFgkHeRMBQAVemeeomsUxv`) had about $18.3M.
+- **Reading:** 59.8 is neutral to mildly bullish, below the 70 overbought mark. The previous candle (13:00 UTC) was 57.0, and RSI peaked at 69.0 at 03:00 UTC.
+- **Price:** SOL is around $73.3 on that pool.
+```
+
+The model asked for 5 RSI values; the kit widens indicator requests to 100, because RSI, EMA and
+MACD only settle over a long window, and passes the model the newest 24. If the model API
 or the network fails, that question ends with one line saying why and the chat goes on. A long
 chat keeps its last ten questions, so it stays inside the model's context.
 

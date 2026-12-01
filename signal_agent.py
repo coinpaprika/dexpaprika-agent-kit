@@ -27,6 +27,7 @@ from openai import APIError, BadRequestError
 from agentkit import (
     LLM,
     NETWORK_ERRORS,
+    SETTLE,
     DexPaprikaError,
     Tools,
     call,
@@ -49,7 +50,7 @@ SIGNALS = {"buy", "sell", "hold"}
 NEEDED = {"rsi": ("value",), "macd": ("histogram",), "bbands": ("lower", "upper")}
 
 SYSTEM = """You turn technical indicators for one DEX pool into a paper trading signal.
-Reply with JSON only: {"signal": "buy" | "sell" | "hold", "reason": "<one sentence>"}.
+Reply with JSON only: {"signal": "buy" | "sell" | "hold", "reason": "<one sentence of at most 25 words>"}.
 Use only the numbers given. Mixed or weak evidence means hold."""
 
 # Anything one pool's data or one failed call can raise. One bad pool should not stop the rest.
@@ -90,7 +91,7 @@ async def snapshot(mcp: Tools, network: str, pool: str, interval: str) -> dict[s
                 "pool_address": pool,
                 "indicator": ind,
                 "interval": interval,
-                "limit": 2,
+                "limit": SETTLE,  # the newest value is settled only at the end of a long window
                 "rationale": why,
             },
         )
@@ -150,7 +151,7 @@ def parse_signal(text: str) -> dict[str, str] | None:
         return None
     if not isinstance(d, dict) or str(d.get("signal", "")).lower() not in SIGNALS:
         return None
-    return {"signal": str(d["signal"]).lower(), "reason": clean(d.get("reason") or "no reason given", 200)}
+    return {"signal": str(d["signal"]).lower(), "reason": clean(d.get("reason") or "no reason given", 300)}
 
 
 async def decide(s: dict[str, Any], llm: LLM | None) -> dict[str, str]:

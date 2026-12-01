@@ -826,7 +826,7 @@ def test_indicator_values_must_be_real_numbers(bad: Any) -> None:
     assert signal_agent.is_number(42.0) and signal_agent.is_number(7)
 
 
-def test_the_indicator_request_asks_for_two_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_indicator_request_asks_for_a_settled_window(monkeypatch: pytest.MonkeyPatch) -> None:
     mcp = FakeMCP(
         {
             "getPoolDetails": {"tokens": []},
@@ -835,7 +835,7 @@ def test_the_indicator_request_asks_for_two_rows(monkeypatch: pytest.MonkeyPatch
         }
     )
     run(signal_agent.snapshot(mcp, "base", "0xp", "1h"))
-    assert {a["limit"] for n, a in mcp.calls if n == "getPoolIndicator"} == {2}
+    assert {a["limit"] for n, a in mcp.calls if n == "getPoolIndicator"} == {agentkit.SETTLE}
 
 
 def test_the_model_api_error_detail_reaches_the_reason() -> None:
@@ -910,3 +910,34 @@ def test_the_waiting_count_leaves_out_pools_under_the_floor(
     seen = dict.fromkeys(["a"])
     assert run(pool_radar.scan(Paged([mixed(["c", "x", "b", "a"], {"x"})]), "base", 5000, seen)) == 0
     assert "2 alerts waiting for the next pass" in capsys.readouterr().out  # b and c, not x
+
+
+@pytest.mark.parametrize(
+    ("args", "want"),
+    [({"limit": 5}, 100), ({}, 100), ({"limit": "x"}, 100), ({"limit": 300}, 300), ({"start": "-2h", "limit": 2}, 2)],
+)
+def test_a_short_indicator_request_is_widened(args: dict[str, Any], want: int) -> None:
+    agentkit.settle("getPoolIndicator", args)
+    assert args.get("limit") == want
+
+
+def test_other_tools_keep_their_limit() -> None:
+    args = {"limit": 3}
+    agentkit.settle("getTokenPools", args)
+    assert args == {"limit": 3}
+
+
+def test_the_model_sees_the_newest_indicator_values() -> None:
+    series = {"data": [{"timestamp": t, "value": t} for t in range(100)]}
+    shown = agentkit.newest("getPoolIndicator", series)
+    assert [v["value"] for v in shown["data"]] == list(range(76, 100))
+    assert "newest 24 of 100" in shown["note"]
+    assert agentkit.newest("getTokenPools", series) is series
+    assert agentkit.newest("getPoolIndicator", {"data": [1, 2]}) == {"data": [1, 2]}
+
+
+def test_the_chat_widens_the_window_and_trims_the_answer() -> None:
+    mcp = FakeMCP({"getPoolIndicator": {"data": [{"value": v} for v in range(100)]}})
+    text = run(agentkit.run_tool(mcp, "getPoolIndicator", '{"limit": 5}', {"getPoolIndicator"}))
+    assert mcp.calls[-1][1]["limit"] == 100
+    assert '"value":99' in text and '"value":75}' not in text
