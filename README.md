@@ -2,6 +2,7 @@
 
 <!-- Made a copy from the template? Point this badge at your repo. -->
 [![ci](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/coinpaprika/dexpaprika-agent-kit/actions/workflows/ci.yml)
+[![Powered by DexPaprika](https://dexpaprika.com/badges/powered-by-dexpaprika.svg)](https://dexpaprika.com)
 
 Three small Python agents for on-chain DEX data that run without you: a chat agent you can put
 in your own app, a bot that posts new liquidity pools, and a job that turns indicators into paper
@@ -122,6 +123,9 @@ Click **Use this template** on GitHub, or fork. Things people usually change fir
 - `rule()` in `signal_agent.py` is the no-model strategy. `SYSTEM` is the one the model follows.
 - `post()` in `pool_radar.py` is where alerts go. Slack, email or a database are a few lines each.
 - The CI badge at the top of this file points at this repo. Change `coinpaprika/dexpaprika-agent-kit` to yours.
+- Keep the Powered by DexPaprika badge if you publish your copy. A public project with it can
+  get the first month of Dev at 99% off through [Built with DexPaprika](https://dexpaprika.com/api/built-with),
+  which gives you a badge with your own token to swap in.
 
 ## Running pool_radar from cron or CI
 
