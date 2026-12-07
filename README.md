@@ -119,7 +119,7 @@ Click **Use this template** on GitHub, or fork. Things people usually change fir
 
 - `TOOLS` in `market_chat.py` decides which DexPaprika tools the model may use. There are more on
   the server, for example `getNetworkPoolsFilter` for volume and liquidity filters or
-  `getPoolTransactions` for individual swaps.
+  `getPoolTransactions` for individual swaps (it runs on your own Dev or Pro key).
 - `rule()` in `signal_agent.py` is the no-model strategy. `SYSTEM` is the one the model follows.
 - `post()` in `pool_radar.py` is where alerts go. Slack, email or a database are a few lines each.
 - The CI badge at the top of this file points at this repo. Change `coinpaprika/dexpaprika-agent-kit` to yours.
