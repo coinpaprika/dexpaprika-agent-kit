@@ -9,7 +9,7 @@ in your own app, a bot that posts new liquidity pools, and a job that turns indi
 signals. They use the hosted [DexPaprika MCP server](https://docs.dexpaprika.com/ai-integration/hosted-mcp-server),
 so there is no server to run, and any chat model with tool calling, including a local one.
 
-Already ask DexPaprika questions from Claude or Cursor? That is you at the keyboard. This kit is
+Already ask DexPaprika questions from Claude or Grok Build (formerly Cursor)? That is you at the keyboard. This kit is
 the code for when nobody is: cron jobs, bots, your own product.
 
 | Agent | What it does | Needs a model |
@@ -187,7 +187,7 @@ server side shows up here before it shows up in your copy.
 ## Also
 
 - [dexpaprika-mcp](https://github.com/coinpaprika/dexpaprika-mcp): the MCP server, to run locally
-  with `npx dexpaprika-mcp@latest` or add to Claude, Cursor and other MCP clients
+  with `npx dexpaprika-mcp@latest` or add to Claude, Grok Build and other MCP clients
 - [DexPaprika docs](https://docs.dexpaprika.com): the REST API behind it
 
 MIT licensed.
